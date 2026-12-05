@@ -282,6 +282,41 @@ pending message by cmid without waiting for the event.
 - The server forwards a VOICE datagram only if the sender owns that stream id (active call
   or floor), to the peer (call) or all other online channel members (PTT), body unchanged.
 
+### 5.5 Server behaviour clarifications (as implemented by `lbc/server/relay.py`)
+
+- Hello: unknown `proto_ver`, an undecodable hello or a key outside the allowlist ⇒ the
+  HS_INIT is dropped (no rejection message in v1; the client times out). Names are
+  sanitized (control/format characters removed, whitespace collapsed, max 32 chars);
+  an empty name becomes `user-<fp8hex>`. The hello name replaces the stored name on
+  every connect.
+- Live pushes (`S_EVENT`, `S_USER`, `S_FLOOR` broadcasts) start once the session has sent
+  `C_SYNC`; anything earlier is covered by the sync itself (so the auto-join `JOINED`
+  events of a new user arrive exactly once, inside its first sync).
+- Sync: `S_USERS` and `S_CHANNELS` are sent with normal priority, the events, any
+  `S_FLOOR` of held floors in the user's channels and `S_SYNC_DONE` as bulk.
+  `S_SYNC_DONE.last_eid` = the server's newest eid (visible to the user or not).
+  Channel events are visible to *current* members (joining a channel shows its recent
+  history; leaving hides it).
+- `C_JOIN` / `C_LEAVE` answer the requester with `S_CHANNELS` (that is how it learns the
+  `cid` of a joined channel). Joining an already-joined channel emits no event. Joining a
+  channel whose floor is held also sends that `S_FLOOR` to the joiner. Channels are never
+  deleted within an epoch. Channel names are lowercased and a leading `#` is ignored.
+- `C_SEND`: text 1…2000 chars (control characters other than `\n`, `\t` removed); channel
+  target requires membership (403); DM target must be a known uid of this epoch (404),
+  online or not. The sender gets `S_SEND_ACK` before its own `S_EVENT`.
+- Pacing: `rate = min(server profile rate_bps, client down_bps)`, where 0 means
+  "unpaced/unknown" and is ignored in the min; updated by `C_RATE`.
+- Calls: `S_CALL` carries `tx_stream`/`rx_stream` already in the ringing states, and
+  `reason = ""` except for state 4, where it is one of `hangup`, `declined`, `timeout`,
+  `disconnected`. Callee offline ⇒ `S_ERROR 404`; caller or callee already in a call ⇒
+  `S_ERROR 409`. VOICE for a call is forwarded only once it is active. A replaced or
+  closed session ends its user's call and releases its floors.
+- `C_PTT down=true` by the current holder re-sends `S_FLOOR` (idempotent); `down=false` by a
+  non-holder is ignored. Stream ids are unique among all live calls and floors.
+- `S_ERROR` codes: 400 malformed / invalid request, 403 not allowed (not a member, not
+  your call), 404 unknown channel / user / call, 409 busy, 500 internal error. A bad
+  message never closes the session.
+
 ## 6. Voice
 
 ### 6.1 Codec2 modes
@@ -338,6 +373,11 @@ VOX (don't send silence) roughly halves average voice bandwidth in conversation.
   in Docker so invites stay valid across restarts), PSK file or `--open`, name,
   allowlist file, default channels, history_limit, sync_limit, profile (server pacing
   default), discovery beacon on/off, `--public-host` used in printed invite.
+- Key and PSK resolution: `--key FILE` / `--psk FILE` (created with a random value if the
+  file does not exist), else env `LBC_SERVER_KEY` / `LBC_PSK`, else a temporary in-memory
+  value with a loud warning (the invite is then always printed). The PSK file has the same
+  format as a key file: one line of base64 of 32 bytes (`lbc keygen --psk -o FILE`).
+  `--sync-limit` defaults to the profile's `sync_limit`.
 - `lbc server --print-invite` prints the invite string (and fingerprint) at startup.
 - Discovery beacon (LAN mode / optional): every 5 s to `255.255.255.255:47801` and multicast
   `239.255.77.77:47801`.

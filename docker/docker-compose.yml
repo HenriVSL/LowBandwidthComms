@@ -1,0 +1,64 @@
+# LBC relay server.  Run from this directory:  docker compose up -d --build
+#
+# The server key and network PSK must stay the same across restarts, otherwise every
+# invite becomes invalid. Create them once (on a machine with lbc installed, or with the
+# image itself):
+#
+#   docker run --rm --entrypoint lbc lbc-server:dev keygen          # -> "private: <base64>"
+#   docker run --rm --entrypoint lbc lbc-server:dev keygen --psk    # -> "psk: <base64>"
+#
+# Option A (default below) - environment variables. Put them in docker/.env (chmod 600):
+#
+#   LBC_SERVER_KEY=<base64 private key>
+#   LBC_PSK=<base64 psk>
+#   LBC_PUBLIC_HOST=relay.example.org
+#
+# Option B - read-only files under ./secrets (docker/secrets/server.key, server.psk, each
+# one line of base64 as written by `lbc keygen -o FILE` / `lbc keygen --psk -o FILE`).
+# The container runs as uid 10001, so the files must be readable by it, e.g.
+#   sudo chown 10001:10001 secrets/server.key secrets/server.psk && chmod 400 secrets/*
+# then comment out the `environment:` key/psk lines, uncomment `volumes:` and add
+# `--key /run/secrets/server.key --psk /run/secrets/server.psk` to `command:`.
+#
+# Without either, the server generates a temporary key + PSK and prints a warning; the
+# invite printed in the log is only valid until the container restarts.
+#
+# Get the invite to hand out:  docker compose logs lbc-server | grep invite
+
+name: lbc
+
+services:
+  lbc-server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: lbc-server:dev
+    restart: unless-stopped
+    ports:
+      - "47800:47800/udp"
+    environment:
+      LBC_SERVER_KEY: ${LBC_SERVER_KEY:-}
+      LBC_PSK: ${LBC_PSK:-}
+    command:
+      - --name
+      - ${LBC_NAME:-lbc}
+      - --profile
+      - ${LBC_PROFILE:-broadband}
+      - --public-host
+      - ${LBC_PUBLIC_HOST:-}
+      - --print-invite
+      # Option B (files):
+      # - --key
+      # - /run/secrets/server.key
+      # - --psk
+      # - /run/secrets/server.psk
+    # volumes:
+    #   - ./secrets/server.key:/run/secrets/server.key:ro
+    #   - ./secrets/server.psk:/run/secrets/server.psk:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

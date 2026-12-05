@@ -1,0 +1,21 @@
+# Build context is the repo root; only pyproject.toml and lbc/ are needed.
+.git
+.gitignore
+.venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+*.egg-info
+build
+dist
+tests
+tools
+docs
+docker
+# never bake secrets into an image
+**/secrets
+**/*.key
+**/*.psk
+keys
+.lbc
+.env
