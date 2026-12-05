@@ -36,6 +36,7 @@ TAG_LEN = 16
 MAX_COUNTER = 2**48
 SACK_BITS = 128           # max bits in an ACK's sack field; also caps the in-flight seq range
 RCV_LIMIT = 4096          # receiver accepts seq < cum + RCV_LIMIT
+MAX_MESSAGE = 1 << 20     # largest reassembled reliable message accepted (bytes)
 ACK_RESERVE = 12          # room kept next to a full REL fragment for a typical piggybacked ACK
 VOICE_QUEUE_MAX = 256
 MIN_FIRST_FRAGMENT = 48   # don't start a message in a datagram with less room than this
@@ -454,6 +455,7 @@ class Session:
         self._rcv_cum = 0
         self._rcv_buf: dict[int, tuple[int, bytes]] = {}
         self._partial: list[bytes] = []
+        self._partial_len = 0
         self._ack_pending = False
         self._ack_immediate = False
         self._ack_deadline = 0.0
@@ -937,9 +939,15 @@ class Session:
                 fl, d = self._rcv_buf.pop(self._rcv_cum)
                 self._rcv_cum += 1
                 self._partial.append(d)
+                self._partial_len += len(d)
+                if self._partial_len > MAX_MESSAGE:
+                    log.warning("reliable message exceeds %d bytes, closing session", MAX_MESSAGE)
+                    self.close("protocol")
+                    return
                 if not fl & wire.REL_MORE:
                     msg = b"".join(self._partial)
                     self._partial = []
+                    self._partial_len = 0
                     self._deliver(msg)
                     if self.closed:
                         return

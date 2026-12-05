@@ -158,6 +158,20 @@ async def test_large_message_fragmentation():
     await teardown(cep, sep)
 
 
+async def test_oversized_message_closes_session(monkeypatch):
+    from lbc import transport
+    monkeypatch.setattr(transport, "MAX_MESSAGE", 5000)
+    net = SimNetwork(latency=0.01, seed=5)
+    server, sep, cep, cs, _, _ = await setup(net)
+    cs.send(b"ok")
+    assert await wait_until(lambda: server.sessions and server.received[server.sessions[0]] == [b"ok"])
+    ss = server.sessions[0]
+    cs.send(bytes(6000))
+    assert await wait_until(lambda: ss.closed)
+    assert server.received[ss] == [b"ok"]
+    await teardown(cep, sep)
+
+
 @pytest.mark.parametrize("seed,loss", [(11, 0.10), (12, 0.20)])
 async def test_ordering_exactly_once_under_loss(seed, loss):
     net = SimNetwork(latency=0.02, jitter=0.03, loss=loss, seed=seed)  # jitter > spacing: reorders
