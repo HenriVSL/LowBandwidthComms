@@ -463,6 +463,30 @@ def test_rx_mode_change_recreates_decoder():
     assert [chunk_value(rx.pull(0.1 + k * 0.02)) for k in range(3)] == [20, 20, 0]
 
 
+def test_rx_mode_churn_on_busy_stream_ignored():
+    FakeCodec.instances.clear()
+    rx = make_rx()
+    t = 0.0
+    for k in range(20):                       # one 20 ms 3200 packet per tick, 1700/1400 every other
+        if k % 2:
+            rx.push(build_voice(1, k, 3, 0, enc_frames([77], 3)), t)
+        else:
+            rx.push(build_voice(1, k, 0, 0, enc_frames([1000 + k], 0)), t)
+        rx.pull(t)
+        t += 0.02
+    assert len(FakeCodec.instances) == 1 and rx.stats()[1]["mode"] == 0
+    assert rx.stats()[1]["mode_ignored"] == 10
+    # a mode that persists for 3 consecutive packets is honoured
+    for k in range(20, 23):
+        rx.push(build_voice(1, k, 3, 0, enc_frames([5], 3)), t)
+        t += 0.02
+    assert len(FakeCodec.instances) == 2 and FakeCodec.instances[0].closed
+    assert rx.stats()[1]["mode"] == 3
+    # an idle stream switches at once
+    rx.push(build_voice(1, 30, 0, 0, enc_frames([9], 0)), t + 1.0)
+    assert len(FakeCodec.instances) == 3 and rx.stats()[1]["mode"] == 0
+
+
 def test_rx_reset():
     rx = make_rx()
     rx.push(build_voice(1, 0, 0, 0, enc_frames([10], 0)), 0.0)

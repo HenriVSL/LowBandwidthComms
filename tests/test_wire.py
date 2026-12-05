@@ -1,6 +1,6 @@
 import pytest
 
-from lbc import wire
+from lbc import crypto, wire
 
 
 @pytest.mark.parametrize("n", [0, 1, 127, 128, 255, 300, 16383, 16384, 2**21, 2**32, 2**48, 2**64 - 1])
@@ -32,9 +32,11 @@ def test_varint_errors():
 
 
 def test_hs_headers():
-    pkt = wire.encode_hs_init(0x1234, b"noise1")
-    assert pkt[:3] == b"\x01\x12\x34"
+    key = crypto.mac1_key(b"\x11" * 32, b"\x22" * 32)
+    pkt = wire.encode_hs_init(0x1234, b"noise1", key)
+    assert pkt[:3] == b"\x01\x12\x34" and len(pkt) == 3 + 6 + wire.MAC1_LEN
     assert wire.decode_hs_init(pkt) == (0x1234, b"noise1")
+    assert wire.check_hs_init_mac1(pkt, key)
     pkt = wire.encode_hs_resp(0xABCD, 0x0102, b"noise2")
     assert pkt[:5] == b"\x02\xab\xcd\x01\x02"
     assert wire.decode_hs_resp(pkt) == (0xABCD, 0x0102, b"noise2")
@@ -43,7 +45,7 @@ def test_hs_headers():
     with pytest.raises(ValueError):
         wire.decode_hs_resp(pkt[:4])
     with pytest.raises(ValueError):
-        wire.decode_hs_resp(wire.encode_hs_init(1, b"x"))
+        wire.decode_hs_resp(wire.encode_hs_init(1, b"x", bytes(32)))
 
 
 @pytest.mark.parametrize("counter", [0, 127, 128, 2**21 - 1, 2**21, 2**47])
@@ -111,3 +113,28 @@ def test_truncated_frames():
 def test_empty_rel_payload():
     seq, flags, data = wire.parse_rel(wire.decode_frames(wire.rel_frame(0, 0, b""))[0][1])
     assert (seq, flags, data) == (0, 0, b"")
+
+
+def test_hs_init_mac1_checks():
+    key = crypto.mac1_key(b"\x11" * 32, b"\x22" * 32)
+    pkt = wire.encode_hs_init(7, b"n" * 120, key)
+    assert wire.check_hs_init_mac1(pkt, key)
+    # wrong key (other psk or server), any flipped bit, missing or truncated mac
+    assert not wire.check_hs_init_mac1(pkt, crypto.mac1_key(b"\x12" * 32, b"\x22" * 32))
+    for i in (0, 1, 3, 50, len(pkt) - 1):
+        bad = bytearray(pkt)
+        bad[i] ^= 0x01
+        assert not wire.check_hs_init_mac1(bytes(bad), key)
+    assert not wire.check_hs_init_mac1(pkt[:-wire.MAC1_LEN], key)
+    assert not wire.check_hs_init_mac1(pkt[:-1], key)
+    assert not wire.check_hs_init_mac1(b"\x01\x00\x07", key)
+    assert not wire.check_hs_init_mac1(b"\x02" + pkt[1:], key)
+
+
+def test_beacon_limits():
+    pk = bytes(range(32))
+    with pytest.raises(ValueError):
+        wire.decode_beacon(wire.encode_beacon(1, 1, pk, "x" * 2000, True))   # too large
+    bomb = b"\x05LBCD" + b"\xdc\x10\x00" + b"\x90" * 1000                    # 4096-item array
+    with pytest.raises(ValueError):
+        wire.decode_beacon(bomb)

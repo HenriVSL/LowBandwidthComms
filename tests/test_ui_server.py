@@ -154,3 +154,27 @@ async def test_with_real_node_settings_roundtrip(tmp_path):
 def test_is_loopback():
     assert is_loopback("127.0.0.1") and is_loopback("::1") and is_loopback("localhost")
     assert not is_loopback("0.0.0.0") and not is_loopback("192.168.1.2")
+
+
+async def test_start_ui_refuses_non_loopback_without_flag():
+    from lbc.client.ui_server import InsecureBindError, start_ui
+    with pytest.raises(InsecureBindError):
+        await start_ui(StubNode(), "0.0.0.0", 0)
+    runner = await start_ui(StubNode(), "127.0.0.1", 0)
+    await runner.cleanup()
+    runner = await start_ui(StubNode(), "0.0.0.0", 0, insecure_bind=True)
+    await runner.cleanup()
+
+
+def test_cli_refuses_non_loopback_ui_host(tmp_path, capsys):
+    import argparse
+    from lbc.client import cli
+    parser = argparse.ArgumentParser(prog="lbc")
+    cli.register(parser.add_subparsers(dest="command", required=True))
+    base = ["client", "--identity", str(tmp_path / "id.key"), "--config", str(tmp_path / "c.json")]
+    args = parser.parse_args(base + ["--ui-host", "0.0.0.0"])
+    assert args.ui_insecure_bind is False
+    assert asyncio.run(cli.main(args)) == 2
+    assert "--ui-insecure-bind" in capsys.readouterr().err
+    assert not (tmp_path / "id.key").exists()          # refused before doing anything
+    assert parser.parse_args(base + ["--ui-host", "0.0.0.0", "--ui-insecure-bind"]).ui_insecure_bind

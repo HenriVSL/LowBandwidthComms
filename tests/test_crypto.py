@@ -192,3 +192,16 @@ def test_replay_window_check_is_pure():
     w.accept(10)
     assert w.check(9) and w.check(9)
     assert w.top == 10
+
+
+def test_mac1_matches_spec_formula():
+    import hashlib
+    psk, pub = bytes(range(32)), bytes(range(32, 64))
+    key = hashlib.blake2s(b"mac1----" + psk + pub, digest_size=32).digest()
+    assert crypto.mac1_key(psk, pub) == key
+    data = b"\x01\x00\x07some handshake bytes"
+    assert crypto.mac1(key, data) == hashlib.blake2s(data, digest_size=16, key=key).digest()
+    assert len(crypto.mac1(key, data)) == crypto.MAC1_LEN == 16
+    # depends on both the psk and the responder key
+    assert crypto.mac1_key(bytes(32), pub) != key
+    assert crypto.mac1_key(psk, bytes(32)) != key

@@ -95,7 +95,7 @@ All multi-byte fixed integers are big-endian unless stated. `varint` = unsigned 
 
 | Type | Name       | Layout |
 |------|------------|--------|
-| 0x01 | HS_INIT    | `type | sender_sid:u16 | noise_msg1` |
+| 0x01 | HS_INIT    | `type | sender_sid:u16 | noise_msg1 | mac1:16` |
 | 0x02 | HS_RESP    | `type | sender_sid:u16 | receiver_sid:u16 | noise_msg2` |
 | 0x03 | DATA       | `type | receiver_sid:u16 | counter:varint | ciphertext+tag16` |
 | 0x05 | BEACON     | `type | "LBCD" | msgpack [ver, port, server_pubkey, name, open:bool]` (plaintext, LAN only) |
@@ -106,6 +106,15 @@ All multi-byte fixed integers are big-endian unless stated. `varint` = unsigned 
   the session's peer address is updated to the packet's source.
 - DATA header overhead: 1 + 2 + 1..3 = 4–6 bytes, plus the 16-byte tag. With IPv4+UDP
   (28 bytes) total per-packet overhead ≈ 49 bytes.
+- `mac1` (WireGuard style) = `BLAKE2s(key = BLAKE2s-256("mac1----" ‖ psk ‖ server_pubkey),
+  digest_size = 16, data = all preceding HS_INIT bytes)`. The responder verifies it in
+  constant time **before** any DH, allocation or rate-limit state and silently drops the
+  packet on mismatch, so a party that knows only the server public key (it is in LAN
+  beacons) cannot make the server do handshake work. In open mode the PSK is the public
+  all-zero value, so mac1 protects nothing there.
+- Any datagram larger than **1500 bytes** (`wire.MAX_DATAGRAM`) is dropped on receipt,
+  whatever the local profile's `mtu` (peers may use different profiles). A profile `mtu`
+  above 1500 is clamped to 1500.
 
 ### 4.2 Handshake: `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`
 
@@ -113,8 +122,26 @@ All multi-byte fixed integers are big-endian unless stated. `varint` = unsigned 
   responder = server. One round trip (1 RTT) before data can flow — important on satcom.
 - msg1 (`-> e, es, s, ss`) payload = `timestamp_ms:u64` (transport level, anti-replay) ‖ app hello bytes.
   msg2 (`<- e, ee, se, psk`) payload = app response bytes.
-- Responder anti-replay: per client static key remember the last accepted timestamp;
-  reject msg1 whose timestamp ≤ that value.
+- Size limits: hello ≤ **256 bytes**, response ≤ **512 bytes**. The hello's first byte is
+  the §5 flags byte and must not have the deflate bit set (hellos are never compressed).
+  The responder checks the msg1 length before DH and drops an oversized or compressed hello
+  before calling the application; the initiator refuses to send one (`ValueError`), and
+  drops an oversized HS_RESP before DH.
+- Responder anti-replay: per client static key remember the timestamp of the last
+  **confirmed** handshake (committed on key confirmation, not on HS_INIT, so an
+  unconfirmed handshake never locks a key out); reject msg1 whose timestamp ≤ that value
+  (logged at WARNING with the key fingerprint and how far behind it is: a client whose
+  clock went backwards is refused until it passes that point or the server restarts).
+  An HS_INIT whose timestamp equals that of a still-pending handshake from the same key is
+  a duplicate and is dropped. At most 10 000 keys are remembered (least recently confirmed
+  forgotten first). Initiators make timestamps strictly increasing within a process
+  (`max(now_ms, last + 1)`).
+- Pending (unconfirmed) responder sessions are capped at 1024 in total and 8 per source
+  IP (per /64 for IPv6); when full, the oldest pending one is evicted. They are discarded
+  after `max(10 s, 8 × rto_initial)` (responder profile) without confirmation: enough for
+  the client's first DATA and several retransmissions of it on satcom.
+- HS_INIT that pass mac1 are rate-limited per source IP (per /64 for IPv6) by a token
+  bucket; bucket state is kept in LRU order and swept incrementally (amortised O(1)).
 - Retries: if no HS_RESP, the client starts a **fresh** handshake (new ephemeral, new sid)
   after 1 s, 2 s, 4 s, … capped at `rto_max`. It keeps all outstanding attempts and accepts
   whichever HS_RESP arrives first.
@@ -151,7 +178,7 @@ bundles share packets with chat when possible).
 | 0x03 | VOICE | opaque unreliable datagram (voice layer, §6.3) |
 | 0x04 | PING  | `id:varint` |
 | 0x05 | PONG  | `id:varint` (echo) |
-| 0x06 | CLOSE | `reason:varint` (0 normal, 1 replaced, 2 timeout, 3 rejected) |
+| 0x06 | CLOSE | `reason:varint` (0 normal, 1 replaced, 2 timeout, 3 rejected, 4 overflow; unknown ⇒ normal) |
 
 Unknown frame types are skipped using `len` (forward compatibility).
 
@@ -163,6 +190,10 @@ Unknown frame types are skipped using `len` (forward compatibility).
 - RTT: SRTT/RTTVAR per RFC 6298 from ACK samples (minus `delay_ms`; Karn's rule: no
   samples from retransmitted seqs). RTO = SRTT + 4·RTTVAR clamped to [`rto_min`, `rto_max`];
   initial `rto_initial`; exponential backoff on timeout.
+- Receive window: the receiver accepts REL seqs `< cum + 128` (the SACK bitmap size; a
+  correct sender never has a larger in-flight seq range) and buffers at most
+  128 × 1500 bytes out of order; frames beyond that are neither buffered nor SACKed (the
+  sender retransmits). A reassembled message larger than 260 KiB closes the session.
 - Fast retransmit: a seq is retransmitted once early when 3 higher seqs are SACKed.
 - ACK policy: delayed up to `ack_delay`, piggybacked on any outgoing DATA; immediate when
   a gap / out-of-order packet is seen. Duplicate REL ⇒ re-ACK.
@@ -175,6 +206,10 @@ Unknown frame types are skipped using `len` (forward compatibility).
 - **Priority** when building a datagram: CONTROL (ACK/PING/PONG/CLOSE) > VOICE >
   REL retransmissions > REL normal > REL bulk. VOICE datagrams older than their `max_age`
   are dropped rather than sent late. Bulk is used for history sync.
+- Bounded queues: unsent reliable data per session (each queued message also charged 64
+  bytes) is capped by `Endpoint.max_queue_bytes` (default 8 MiB); exceeding it closes the
+  session with `CLOSE(overflow)`. A PING is answered with one PONG for the latest PING id
+  received (PONGs are coalesced, never queued); at most 8 own PINGs are queued.
 - Keepalive: PING if nothing was sent for `keepalive` seconds. A session is dead if
   nothing is received for `session_timeout` (default `max(3·keepalive, 90 s)`). The client
   then re-handshakes with backoff and re-syncs (§5.3).
@@ -204,6 +239,17 @@ Every reliable message = `flags:u8 ‖ body`. flags bit0 = body is raw-deflate c
 body is a msgpack **array** whose first element is the message code. Arrays + small
 integer ids (not maps / strings) keep messages tiny.
 
+Decoder limits (a message violating any of them is rejected as malformed):
+(decompressed) body ≤ 256 KiB by default — the largest legitimate messages are the
+S_USERS / S_CHANNELS lists, ~45–60 bytes per row for typical names (≤ ~145 with 32
+four-byte characters), so this holds 4096 typical rows; any list ≤ 4096 items; str ≤ 8192
+bytes (2000-char text in 4-byte UTF-8); bin ≤ 1024; map ≤ 64 entries; no ext types;
+containers nested ≤ 3 levels (message → list → row). Client→server messages are much
+smaller (C_SEND text ≤ 2000 chars), so a server decodes them with a 16 KiB body cap
+(`messages.MAX_CLIENT_MESSAGE`): every msgpack object is ≥ 1 byte, so the body cap is
+what bounds the CPU a single (well-compressed) message can cost. A server must not send
+lists longer than 4096 entries or messages larger than 256 KiB (no pagination in v1).
+
 IDs are compact integers assigned by the server and valid for one **epoch** (one server
 boot; epoch = random u32): `uid` (user, one per client static key), `cid` (channel),
 `eid` (event, strictly increasing), `call_id`, `stream_id` (voice stream, u16-range).
@@ -212,7 +258,9 @@ boot; epoch = random u32): `uid` (user, one per client static key), `cid` (chann
 
 - Client hello (msg1, after the 8-byte timestamp): `[proto_ver=1, name:str, down_bps:int]`
 - Server response (msg2): `[epoch:int, uid:int, server_name:str]`
-- Both are encoded exactly like reliable messages (`flags:u8 ‖ msgpack array`, see above).
+- Both are encoded like reliable messages (`flags:u8 ‖ msgpack array`, see above) but are
+  **never compressed** (flags = 0) and are at most 256 bytes each; the encoder truncates
+  the name to fit, the decoder rejects the deflate flag or anything larger (§4.2).
 
 ### 5.2 Messages
 
@@ -286,9 +334,21 @@ pending message by cmid without waiting for the event.
 
 - Hello: unknown `proto_ver`, an undecodable hello or a key outside the allowlist ⇒ the
   HS_INIT is dropped (no rejection message in v1; the client times out). Names are
-  sanitized (control/format characters removed, whitespace collapsed, max 32 chars);
-  an empty name becomes `user-<fp8hex>`. The hello name replaces the stored name on
-  every connect.
+  sanitized (control/format characters removed — except ZWJ/ZWNJ and emoji tag characters,
+  so emoji sequences survive; bidi controls U+202A–202E, U+2066–2069, U+200E/200F, U+061C
+  always go — whitespace collapsed, max 32 chars); an empty name becomes `user-<fp8hex>`.
+  The hello name replaces the stored name on every connect.
+- Uid allocation: the welcome must carry the uid, but a user only exists once its session
+  is confirmed (first valid DATA). A handshake from an unknown key therefore only
+  *reserves* a uid (bounded `max_pending`, default 1024, oldest evicted; expires after
+  `pending_ttl`, default profile `session_timeout` + 30 s); a repeated handshake of the same
+  key reuses its reservation, and a known (confirmed) key always gets its existing uid.
+  Uids are never reused within an epoch. A session confirmed after its reservation was
+  evicted/expired is closed (`rejected`) and the client simply reconnects.
+- User cap: at most `max_users` (default 1500, so a worst-case S_USERS list stays under the client decode limit) identities per epoch. When full, the relay
+  first forgets one offline user nothing refers to (never synced and no MSG event in the
+  ring buffer; else no memberships and no event in the ring at all) — such a key gets a new
+  uid if it comes back; if none qualifies, handshakes from new keys are dropped (logged).
 - Live pushes (`S_EVENT`, `S_USER`, `S_FLOOR` broadcasts) start once the session has sent
   `C_SYNC`; anything earlier is covered by the sync itself (so the auto-join `JOINED`
   events of a new user arrive exactly once, inside its first sync).
@@ -301,11 +361,24 @@ pending message by cmid without waiting for the event.
   `cid` of a joined channel). Joining an already-joined channel emits no event. Joining a
   channel whose floor is held also sends that `S_FLOOR` to the joiner. Channels are never
   deleted within an epoch. Channel names are lowercased and a leading `#` is ignored.
-- `C_SEND`: text 1…2000 chars (control characters other than `\n`, `\t` removed); channel
+- `C_SEND`: text 1…2000 chars (control characters other than `\n`, `\t` and the bidi
+  controls listed above removed; ZWJ / variation selectors kept); channel
   target requires membership (403); DM target must be a known uid of this epoch (404),
   online or not. The sender gets `S_SEND_ACK` before its own `S_EVENT`.
 - Pacing: `rate = min(server profile rate_bps, client down_bps)`, where 0 means
-  "unpaced/unknown" and is ignored in the min; updated by `C_RATE`.
+  "unpaced/unknown" and is ignored in the min; updated by `C_RATE`. A non-zero `down_bps`
+  (hello or `C_RATE`) below `min_down_bps` (300) is raised to 300.
+- Abuse limits (per user, all configurable in `RelayConfig`): every `C_*` message costs a
+  token from a bucket of 10/s, burst 40; `C_SET_NAME`, `C_JOIN`, `C_LEAVE` additionally
+  from a bucket of 1/s, burst 3. Over the limit the message is dropped and answered with
+  `S_ERROR 429` — at most one 429 per second, the rest silently. `C_HANGUP` and
+  `C_PTT down=false` are never limited. A user may create at most 10 channels per epoch
+  (`C_JOIN` of a new name beyond that ⇒ 403). The first `C_SYNC` of a session is always
+  served; a later one with the same `[epoch, since_eid]` within 5 s is ignored, other later
+  ones are limited to 0.2/s, burst 2 (⇒ 429). `S_ERROR` emission is capped per session
+  (5/s, burst 20; excess errors are dropped). Clients pace their own `C_SEND`s well below
+  these limits (the reference client: 4/s, burst 16) so a flushed offline queue is not
+  refused.
 - Calls: `S_CALL` carries `tx_stream`/`rx_stream` already in the ringing states, and
   `reason = ""` except for state 4, where it is one of `hangup`, `declined`, `timeout`,
   `disconnected`. Callee offline ⇒ `S_ERROR 404`; caller or callee already in a call ⇒
@@ -314,8 +387,9 @@ pending message by cmid without waiting for the event.
 - `C_PTT down=true` by the current holder re-sends `S_FLOOR` (idempotent); `down=false` by a
   non-holder is ignored. Stream ids are unique among all live calls and floors.
 - `S_ERROR` codes: 400 malformed / invalid request, 403 not allowed (not a member, not
-  your call), 404 unknown channel / user / call, 409 busy, 500 internal error. A bad
-  message never closes the session.
+  your call, channel creation limit), 404 unknown channel / user / call, 409 busy, 429 rate
+  limited (request dropped; retry later), 500 internal error. A bad message never closes
+  the session.
 
 ## 6. Voice
 
@@ -367,8 +441,10 @@ VOX (don't send silence) roughly halves average voice bandwidth in conversation.
 
 ## 7. Relay server
 
-- State in RAM only: users (by static key), channels + membership, event ring buffer
-  (`history_limit`, default 10000), calls, floors, last handshake timestamps.
+- State in RAM only: users (by static key, at most `max_users`), uid reservations of
+  unconfirmed handshakes (bounded, expiring), channels + membership, event ring buffer
+  (`history_limit`, default 10000), calls, floors, per-user rate-limit buckets, last
+  handshake timestamps. Every per-client structure is bounded (§5.5).
 - Config: bind host/port, static key file (generated if missing, and printed — mount it
   in Docker so invites stay valid across restarts), PSK file or `--open`, name,
   allowlist file, default channels, history_limit, sync_limit, profile (server pacing
@@ -381,7 +457,9 @@ VOX (don't send silence) roughly halves average voice bandwidth in conversation.
   `--sync-limit` defaults to the profile's `sync_limit`.
 - `lbc server --print-invite` prints the invite string (and fingerprint) at startup.
 - Discovery beacon (LAN mode / optional): every 5 s to `255.255.255.255:47801` and multicast
-  `239.255.77.77:47801`.
+  `239.255.77.77:47801`. The listener (`discover()`) ignores beacons larger than 512 bytes,
+  keeps at most 64 distinct (host, port, key) entries per scan and strips control/format
+  characters from the advertised name (max 64 chars).
 - Docker: slim Python image, non-root, read-only rootfs, no volumes except the key/psk
   mounted read-only (or passed via env `LBC_SERVER_KEY`, `LBC_PSK` base64), UDP 47800.
 
@@ -390,9 +468,13 @@ VOX (don't send silence) roughly halves average voice bandwidth in conversation.
 `lbc client [--invite …] [--profile satcom] [--ui-port 8765] [--serve [--open]] [--name …]`
 - Serves `lbc/web/` and `/ws` on 127.0.0.1 only. Rejects WebSocket upgrades whose
   `Origin` is not `http://127.0.0.1:<port>` or `http://localhost:<port>` (prevents other
-  web sites from driving the daemon).
+  web sites from driving the daemon). `--ui-host` with a non-loopback address is refused
+  unless `--ui-insecure-bind` is also given (the Origin check means nothing to non-browser
+  clients, which could then drive the daemon and read the invite).
 - Holds all state in memory; persists only identity key and `~/.config/lbc/client.json`
-  (name, last invite, profile + overrides, voice settings).
+  (name, last invite, profile + overrides, voice settings). The config holds the invite
+  (PSK), so it is written mode 0600 via a fresh uniquely named temp file (`O_EXCL`,
+  `fchmod 0600`) and an atomic rename.
 - Reconnects automatically; re-syncs with `(epoch, last_eid)`.
 
 ### 8.1 WebSocket — text frames (JSON)
@@ -427,6 +509,9 @@ Clarifications (as implemented by the UI):
 - Call ended ⇒ `{ev:"call", call:null, reason}`. `hangup` carries no call_id.
 - `voice_available` is in the snapshot (and may be repeated on `settings`).
 - PTT busy ⇒ plain `error` event.
+- Names and message text are rendered bidi-isolated (`<bdi>` / `unicode-bidi: isolate`,
+  `dir="auto"`). When two online users share a display name, the short fingerprint is shown
+  next to the name in message headers and highlighted in the user list.
 
 UI → daemon (`op`):
 - `{op:"connect", invite}` · `{op:"connect_discovered", host, port}` (open servers only) · `{op:"disconnect"}`
@@ -456,9 +541,30 @@ UI → daemon (`op`):
   option, but costs bandwidth.)
 - The hello payload in msg1 is encrypted but lacks forward secrecy against later
   server-key compromise (inherent to IK) — it contains only name and rate.
-- Local UI bound to loopback + Origin check. No secrets in the browser.
-- No DoS cookie mechanism in v1 (trusted deployment); handshake processing is rate-limited
-  per source IP on the server.
+- Local UI bound to loopback + Origin check (non-loopback only with `--ui-insecure-bind`).
+  No secrets in the browser — with one deliberate exception: in `--serve` mode the daemon
+  sends the relay's invite (which contains the PSK) to the local UI (`serving` event /
+  snapshot) so the host can copy and share it. Anyone who can use the local UI can read it.
+- Text spoofing: the relay strips bidi control characters from names and message text, the
+  UI isolates user-controlled text, and duplicate online display names are disambiguated by
+  fingerprint. The fingerprint, not the name, identifies a user.
+- Abuse by PSK holders (buggy or hostile clients) is bounded on the relay: uid reservations,
+  user cap, per-user message / name / join / sync token buckets, channel-creation cap,
+  `down_bps` floor and capped `S_ERROR` output (§5.5). A hostile talker switching the
+  codec2 mode every packet cannot force decoder churn: a receiver switches a busy stream's
+  decoder only after 3 consecutive packets in the new mode (or once the stream is idle).
+- Pre-authentication DoS: HS_INIT carries a PSK-keyed `mac1` (§4.1) checked before any
+  DH, so without the PSK nobody can make the server decrypt, parse or allocate anything.
+  In **open mode the PSK is public**, so there mac1 is no protection and anyone can
+  complete handshakes; the remaining bounds apply to everyone: hello ≤ 256 bytes and never
+  compressed, per-IP handshake rate limit, pending sessions capped (1024 total, 8 per IP or
+  IPv6 /64, oldest evicted, short timeout), anti-replay state only for confirmed keys and
+  bounded (LRU 10 000).
+- Authenticated peers are bounded too: datagrams > 1500 bytes dropped, reorder buffer ≤ 128
+  frames / 192 kB, reassembled messages ≤ 260 KiB, unsent queue ≤ `max_queue_bytes` (then
+  CLOSE(overflow)), one coalesced PONG, message decoder limits (§5).
+- No DoS cookie (WireGuard mac2) in v1: a PSK holder spoofing source addresses can still
+  use up the handshake rate limit and pending slots of other addresses.
 
 ## 10. Internal Python APIs (module contracts)
 
@@ -504,9 +610,16 @@ class Endpoint:
     on_session: Callable[["Session", bytes], None] | None
         # called once the responder session is confirmed (first valid DATA); args (session, hello_bytes)
     on_beacon: Callable[[bytes, tuple], None] | None     # raw BEACON packets (optional)
+    # tunables (class attributes, may be overridden per instance):
+    hs_rate = 5.0; hs_burst = 20.0; max_hs_buckets = 65536      # HS_INIT rate limit per IP
+    max_queue_bytes = 8 * 2**20      # per-session unsent reliable data; beyond: CLOSE(overflow)
+    max_pending = 1024; max_pending_per_ip = 8                    # unconfirmed sessions
+    pending_timeout: float | None = None   # None: max(10 s, 8 * profile.rto_initial)
+    max_ts_entries = 10000                 # anti-replay timestamps kept (LRU)
     async def connect(self, addr, server_pubkey: bytes, psk: bytes, hello: bytes,
                       timeout: float = 60.0, profile: LinkProfile | None = None) -> tuple["Session", bytes]
-        # returns (session, response_bytes); raises TimeoutError
+        # returns (session, response_bytes); raises TimeoutError;
+        # ValueError if hello > 256 bytes or has the deflate flag (SPEC §4.2)
     def sendto_raw(self, data: bytes, addr) -> None      # used for beacons
     async def close(self) -> None
 
@@ -540,9 +653,12 @@ Code constants exactly as in §5.2 (`C_SYNC = 1`, … `S_ERROR = 199`), event ki
 CALL_ACTIVE = 3, CALL_ENDED = 4`.
 ```python
 def encode(msg: list) -> bytes      # flags byte + msgpack (deflate if smaller)
-def decode(data: bytes) -> list     # raises ValueError on garbage
+def decode(data: bytes, max_size: int = MAX_MESSAGE_SIZE) -> list
+    # raises ValueError on garbage or limit violations (§5); servers pass
+    # max_size=MAX_CLIENT_MESSAGE (16 KiB) for client messages
 def encode_hello(name, down_bps) -> bytes; def decode_hello(b) -> tuple[int, str, int]
 def encode_welcome(epoch, uid, server_name) -> bytes; def decode_welcome(b) -> tuple[int, int, str]
+    # never compressed, <= MAX_HELLO / MAX_WELCOME (256) bytes; decoders reject otherwise
 ```
 
 ### 10.5 `lbc/codec2.py`

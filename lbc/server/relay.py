@@ -21,7 +21,7 @@ import secrets
 import socket
 import time
 import unicodedata
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +41,7 @@ E_BAD_REQUEST = 400
 E_FORBIDDEN = 403
 E_NOT_FOUND = 404
 E_BUSY = 409
+E_RATE = 429
 E_INTERNAL = 500
 
 
@@ -63,6 +64,23 @@ class RelayConfig:
     ring_timeout: float = 60.0         # unanswered call ends after this (s)
     ptt_max_talk: float = 30.0         # floor is taken back after this (s)
     voice_max_age: float = 0.6         # forwarded VOICE datagrams older than this are dropped
+    # --- abuse limits (SPEC §5.5); a rate <= 0 disables that bucket ---
+    max_users: int = 1500              # known identities per epoch; new keys beyond are refused
+                                       # (keeps a worst-case S_USERS list under messages.MAX_MESSAGE_SIZE)
+    max_pending: int = 1024            # uid reservations of handshakes not yet confirmed
+    pending_ttl: float | None = None   # reservation lifetime (s); None = profile.session_timeout + 30
+    msg_rate: float = 10.0             # C_* messages per second per user ...
+    msg_burst: float = 40.0            # ... and the bucket size
+    slow_rate: float = 1.0             # C_SET_NAME / C_JOIN / C_LEAVE per second per user ...
+    slow_burst: float = 3.0
+    sync_min_interval: float = 5.0     # identical repeated C_SYNC within this window is ignored
+    sync_rate: float = 0.2             # further (non-identical) C_SYNC in the same session ...
+    sync_burst: float = 2.0
+    error_rate: float = 5.0            # S_ERROR per second per session ...
+    error_burst: float = 20.0
+    rate_error_interval: float = 1.0   # at most one S_ERROR 429 per this many seconds
+    max_channels_per_user: int = 10    # channels a user may create per epoch
+    min_down_bps: int = 300            # floor for a non-zero client down_bps
 
 
 class ProtoError(Exception):
@@ -76,21 +94,55 @@ class ProtoError(Exception):
 # helpers
 # ---------------------------------------------------------------------------------------
 _STRIP_CATEGORIES = ("Cc", "Cf", "Cs", "Co", "Cn")
+# Bidi embedding / override / isolate controls and marks: they let a sender visually reorder
+# the surrounding text (spoofing). Stripped from names and message text.
+BIDI_CONTROLS = frozenset(chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A),
+                                           0x200E, 0x200F, 0x061C))
+# Format characters emoji need (ZWJ sequences, tag sequences for subdivision flags).
+_KEEP_FORMAT = frozenset(("\u200c", "\u200d", *(chr(c) for c in range(0xE0020, 0xE0080))))
+
+
+def _name_char_ok(c: str) -> bool:
+    if c in " \t\n" or c in _KEEP_FORMAT:
+        return True
+    return unicodedata.category(c) not in _STRIP_CATEGORIES
 
 
 def sanitize_name(name: Any) -> str:
-    """Strip control/format chars, collapse whitespace, cap at 32 chars. May return ''."""
+    """Strip control/format chars (keeping ZWJ / emoji tags; bidi controls always go),
+    collapse whitespace, cap at 32 chars. May return ''."""
     if not isinstance(name, str):
         return ""
-    out = "".join(c for c in name if unicodedata.category(c) not in _STRIP_CATEGORIES
-                  or c in " \t\n")
+    out = "".join(c for c in name if _name_char_ok(c))
     out = " ".join(out.split())
     return out[:MAX_NAME].strip()
 
 
 def sanitize_text(text: str) -> str:
-    """Drop control characters except newline and tab."""
-    return "".join(c for c in text if c in "\n\t" or unicodedata.category(c) != "Cc")
+    """Drop control characters except newline and tab, and bidi control characters."""
+    return "".join(c for c in text if c in "\n\t" or (
+        c not in BIDI_CONTROLS and unicodedata.category(c) != "Cc"))
+
+
+class TokenBucket:
+    """Classic token bucket; ``rate <= 0`` means unlimited."""
+    __slots__ = ("rate", "burst", "tokens", "t")
+
+    def __init__(self, rate: float, burst: float, now: float):
+        self.rate = float(rate)
+        self.burst = max(1.0, float(burst))
+        self.tokens = self.burst
+        self.t = now
+
+    def take(self, now: float, n: float = 1.0) -> bool:
+        if self.rate <= 0:
+            return True
+        self.tokens = min(self.burst, self.tokens + max(0.0, now - self.t) * self.rate)
+        self.t = now
+        if self.tokens < n:
+            return False
+        self.tokens -= n
+        return True
 
 
 def effective_rate(server_bps: int, client_bps: int) -> int:
@@ -120,9 +172,11 @@ def _args(msg: list, n: int, name: str) -> list:
 
 
 class User:
-    __slots__ = ("uid", "pubkey", "fp", "name", "session", "channels", "down_bps", "synced")
+    __slots__ = ("uid", "pubkey", "fp", "name", "session", "channels", "down_bps", "synced",
+                 "ever_synced", "last_ref", "last_msg_ref", "created", "bucket", "slow",
+                 "sync_bucket", "err_bucket", "last_429", "last_sync")
 
-    def __init__(self, uid: int, pubkey: bytes, name: str):
+    def __init__(self, uid: int, pubkey: bytes, name: str, cfg: RelayConfig, now: float):
         self.uid = uid
         self.pubkey = pubkey
         self.fp = identity.short_fp(pubkey)
@@ -131,6 +185,16 @@ class User:
         self.channels: set[int] = set()
         self.down_bps = 0
         self.synced = False      # live pushes start once the session has sent C_SYNC
+        self.ever_synced = False
+        self.last_ref = 0        # newest eid of an event naming this user
+        self.last_msg_ref = 0    # newest eid of a MSG event from / to this user
+        self.created = 0         # channels created this epoch
+        self.bucket = TokenBucket(cfg.msg_rate, cfg.msg_burst, now)
+        self.slow = TokenBucket(cfg.slow_rate, cfg.slow_burst, now)
+        self.sync_bucket = TokenBucket(cfg.sync_rate, cfg.sync_burst, now)
+        self.err_bucket = TokenBucket(cfg.error_rate, cfg.error_burst, now)
+        self.last_429 = float("-inf")
+        self.last_sync: tuple | None = None   # (time, epoch, since) of this session's last C_SYNC
 
     @property
     def online(self) -> bool:
@@ -187,7 +251,10 @@ class RelayState:
     def __init__(self, config: RelayConfig):
         self.config = config
         self.epoch = secrets.randbelow(0xFFFFFFFF) + 1     # non-zero u32
-        self._uids: dict[bytes, int] = {}                  # pubkey -> uid (allocated at handshake)
+        self.clock = time.monotonic                        # replaceable in tests
+        self._uids: dict[bytes, int] = {}                  # pubkey -> uid of confirmed users
+        # uids handed out in welcomes of handshakes not confirmed yet: pubkey -> (uid, expiry)
+        self._reserved: OrderedDict[bytes, tuple[int, float]] = OrderedDict()
         self.users: dict[int, User] = {}                   # confirmed users only
         self.channels: dict[int, Channel] = {}
         self._chan_by_name: dict[str, int] = {}
@@ -224,33 +291,107 @@ class RelayState:
             raise HandshakeRejected(f"unsupported proto_ver {ver!r}")
         uid = self._uids.get(pubkey)
         if uid is None:
-            uid = self._uids[pubkey] = self._next_uid
-            self._next_uid += 1
+            uid = self._reserve(pubkey)
         return M.encode_welcome(self.epoch, uid, self.config.name)
 
-    def connected(self, session, hello: bytes) -> User:
-        """A session is confirmed. Registers / updates the user and announces presence."""
+    # A uid is only *reserved* at handshake time (the welcome must carry it) and becomes a
+    # user when the session is confirmed. Reservations are bounded (oldest evicted) and
+    # expire, so handshakes that never confirm cannot grow the state. Uids are never reused
+    # within an epoch, so an evicted reservation can never alias another user.
+    def _pending_ttl(self) -> float:
+        ttl = self.config.pending_ttl
+        return float(ttl) if ttl is not None else self.config.profile.session_timeout + 30.0
+
+    def _expire_reservations(self, now: float) -> None:
+        res = self._reserved
+        while res:
+            key, (_uid, exp) = next(iter(res.items()))
+            if exp > now:
+                break
+            del res[key]
+
+    def _reserve(self, pubkey: bytes) -> int:
+        now = self.clock()
+        self._expire_reservations(now)
+        r = self._reserved.pop(pubkey, None)
+        if r is not None:
+            uid = r[0]
+        else:
+            if len(self.users) >= self.config.max_users and not self._prune_users():
+                log.warning("refusing new identity %s: user limit (%d) reached",
+                            identity.fingerprint(pubkey), self.config.max_users)
+                raise HandshakeRejected("user limit reached")
+            uid = self._next_uid
+            self._next_uid += 1
+            while len(self._reserved) >= max(1, self.config.max_pending):
+                self._reserved.popitem(last=False)
+        self._reserved[pubkey] = (uid, now + self._pending_ttl())
+        return uid
+
+    def _prune_users(self) -> bool:
+        """Forget one offline user nothing refers to; True if one was removed.
+
+        First choice: never synced and no MSG event in the ring buffer (its auto-join
+        events are harmless). Second: no memberships and no event in the ring at all."""
+        first_eid = self.events[0][0] if self.events else self.last_eid + 1
+        tiers = (lambda u: not u.ever_synced and u.last_msg_ref < first_eid,
+                 lambda u: not u.channels and u.last_ref < first_eid)
+        for ok in tiers:
+            for u in self.users.values():
+                if u.session is None and u.uid not in self._call_of and ok(u):
+                    self._forget(u)
+                    return True
+        return False
+
+    def _forget(self, user: User) -> None:
+        log.info("pruning offline user %d %r (%s)", user.uid, user.name, user.fp)
+        for cid in user.channels:
+            ch = self.channels.get(cid)
+            if ch is not None:
+                ch.members.discard(user.uid)
+        del self.users[user.uid]
+        if self._uids.get(user.pubkey) == user.uid:
+            del self._uids[user.pubkey]
+
+    def connected(self, session, hello: bytes) -> User | None:
+        """A session is confirmed. Registers / updates the user and announces presence.
+        Returns None (and closes the session) if the identity cannot be admitted."""
         pubkey = session.peer_pubkey
         try:
             _ver, raw_name, down = M.decode_hello(hello)
         except ValueError:
             raw_name, down = "", 0
         uid = self._uids.get(pubkey)
-        if uid is None:     # handshake() normally allocated it; be defensive
-            uid = self._uids[pubkey] = self._next_uid
-            self._next_uid += 1
+        if uid is None:
+            r = self._reserved.pop(pubkey, None)
+            reason = None
+            if r is None:     # reservation expired / evicted: the client's uid is unknown
+                reason = "uid reservation expired"
+            elif len(self.users) >= self.config.max_users and not self._prune_users():
+                reason = f"user limit ({self.config.max_users}) reached"
+            if reason is not None:
+                log.warning("closing confirmed session of %s: %s",
+                            identity.fingerprint(pubkey), reason)
+                try:
+                    session.close("rejected")
+                except Exception:
+                    log.exception("close failed")
+                return None
+            uid = self._uids[pubkey] = r[0]
         name = sanitize_name(raw_name) or f"user-{identity.short_fp(pubkey)}"
         user = self.users.get(uid)
         new = user is None
         if new:
-            user = self.users[uid] = User(uid, pubkey, name)
+            user = self.users[uid] = User(uid, pubkey, name, self.config, self.clock())
         else:
             user.name = name
             if user.session is not None and user.session is not session:
                 self._end_activity(user, "disconnected")
         user.session = session
         user.synced = False
-        user.down_bps = max(0, int(down))
+        user.last_sync = None
+        user.err_bucket = TokenBucket(self.config.error_rate, self.config.error_burst, self.clock())
+        user.down_bps = self._floor_bps(int(down))
         self._apply_rate(user)
         log.info("user %d %r (%s) connected from %s", uid, name, user.fp,
                  getattr(session, "peer_addr", "?"))
@@ -278,6 +419,12 @@ class RelayState:
             return None
         return user
 
+    def _floor_bps(self, bps: int) -> int:
+        """0 = no client limit; anything else is raised to ``min_down_bps``."""
+        if bps <= 0:
+            return 0
+        return max(bps, int(self.config.min_down_bps))
+
     def _apply_rate(self, user: User) -> None:
         if user.session is None:
             return
@@ -287,25 +434,55 @@ class RelayState:
             log.exception("set_rate failed")
 
     # ---- messages --------------------------------------------------------------------
+    _SLOW_CODES = frozenset((M.C_SET_NAME, M.C_JOIN, M.C_LEAVE))
+
+    @staticmethod
+    def _releases(msg: list) -> bool:
+        """Messages that only free resources are never rate limited (a throttled client
+        must still be able to hang up / release the floor)."""
+        code = msg[0]
+        return code == M.C_HANGUP or (code == M.C_PTT and len(msg) > 2 and msg[2] in (False, 0))
+
+    def _charge(self, user: User, code: Any) -> None:
+        now = self.clock()
+        if not user.bucket.take(now):
+            raise ProtoError(E_RATE, "rate limit exceeded, slow down")
+        if type(code) is int and code in self._SLOW_CODES and not user.slow.take(now):
+            raise ProtoError(E_RATE, "too many join/leave/name changes, slow down")
+
     def message(self, user: User, data: bytes) -> None:
         """Handle one reliable message from ``user``. Never raises."""
         code = None
         try:
             try:
-                msg = M.decode(data)
+                msg = M.decode(data, max_size=M.MAX_CLIENT_MESSAGE)
             except ValueError as e:
+                self._charge(user, None)
                 raise ProtoError(E_BAD_REQUEST, f"malformed message: {e}") from None
             code = msg[0]
+            if not self._releases(msg):
+                self._charge(user, code)
             handler = self._handlers.get(code)
             if handler is None:
                 raise ProtoError(E_BAD_REQUEST, f"unknown message code {code}")
             handler(self, user, msg)
         except ProtoError as e:
             log.info("user %d: code %s -> error %d %s", user.uid, code, e.code, e.text)
-            self._send(user, [M.S_ERROR, e.code, e.text])
+            self._send_error(user, e.code, e.text)
         except Exception:
             log.exception("user %d: error handling message code %s", user.uid, code)
-            self._send(user, [M.S_ERROR, E_INTERNAL, "internal server error"])
+            self._send_error(user, E_INTERNAL, "internal server error")
+
+    def _send_error(self, user: User, code: int, text: str) -> None:
+        """S_ERROR, capped per session; 429 at most once per ``rate_error_interval``."""
+        now = self.clock()
+        if code == E_RATE:
+            if now - user.last_429 < self.config.rate_error_interval:
+                return
+            user.last_429 = now
+        if not user.err_bucket.take(now):
+            return
+        self._send(user, [M.S_ERROR, code, text])
 
     def _send(self, user: User, msg: list, bulk: bool = False) -> None:
         self._send_raw(user, M.encode(msg), bulk)
@@ -337,9 +514,19 @@ class RelayState:
     def _on_sync(self, user: User, msg: list) -> None:
         epoch, since = _args(msg, 2, "C_SYNC")
         epoch, since = _int(epoch, "epoch"), _int(since, "since_eid")
+        now = self.clock()
+        prev = user.last_sync
+        if prev is not None:      # not the first sync of this session
+            if (prev[1], prev[2]) == (epoch, since) and now - prev[0] < self.config.sync_min_interval:
+                log.debug("user %d: ignoring repeated C_SYNC", user.uid)
+                return
+            if not user.sync_bucket.take(now):
+                raise ProtoError(E_RATE, "too many C_SYNC requests")
+        user.last_sync = (now, epoch, since)
         if epoch != self.epoch:
             since = 0
         user.synced = True
+        user.ever_synced = True
         self._send(user, [M.S_USERS, [u.row() for u in self.users.values()]])
         self._send_channels(user)
         picked = []
@@ -369,7 +556,7 @@ class RelayState:
     # C_JOIN [2, name]
     def _on_join(self, user: User, msg: list) -> None:
         (name,) = _args(msg, 1, "C_JOIN")
-        ch = self._get_or_create_channel(self._channel_name(name))
+        ch = self._get_or_create_channel(self._channel_name(name), creator=user)
         if ch.cid not in user.channels:
             self._join(user, ch)
         self._send_channels(user)
@@ -385,12 +572,17 @@ class RelayState:
             raise ProtoError(E_BAD_REQUEST, "invalid channel name (allowed: [a-z0-9_-]{1,32})")
         return name
 
-    def _get_or_create_channel(self, name: str) -> Channel:
+    def _get_or_create_channel(self, name: str, creator: User | None = None) -> Channel:
         cid = self._chan_by_name.get(name)
         if cid is not None:
             return self.channels[cid]
         if len(self.channels) >= MAX_CHANNELS:
             raise ProtoError(E_FORBIDDEN, "too many channels")
+        if creator is not None:
+            if creator.created >= self.config.max_channels_per_user:
+                raise ProtoError(E_FORBIDDEN, "channel creation limit reached "
+                                 f"({self.config.max_channels_per_user} per user)")
+            creator.created += 1
         ch = Channel(self._next_cid, name)
         self._next_cid += 1
         self.channels[ch.cid] = ch
@@ -468,7 +660,7 @@ class RelayState:
         bps = _int(bps, "down_bps")
         if bps < 0:
             raise ProtoError(E_BAD_REQUEST, "down_bps must be >= 0")
-        user.down_bps = bps
+        user.down_bps = self._floor_bps(bps)
         self._apply_rate(user)
 
     # ---- events ----------------------------------------------------------------------
@@ -478,6 +670,13 @@ class RelayState:
         eid, ts = self.last_eid, int(time.time())
         data = M.encode([M.S_EVENT, eid, ts, kind, *fields])
         self.events.append((eid, vis, data))
+        refs = {fields[0], *(vis[1:] if vis[0] == M.TARGET_DM else ())}
+        for uid in refs:
+            u = self.users.get(uid)
+            if u is not None:
+                u.last_ref = eid
+                if kind == M.EV_MSG:
+                    u.last_msg_ref = eid
         if ack is not None:
             sender, cmid = ack
             self._send(sender, [M.S_SEND_ACK, cmid, eid, ts])
@@ -761,6 +960,8 @@ class Relay:
 
     def _on_session(self, session, hello: bytes) -> None:
         user = self.state.connected(session, hello)
+        if user is None:
+            return
         session.on_close = lambda reason, s=session: self.state.disconnected(s, reason)
         session.on_datagram = lambda body, u=user, s=session: (
             self.state.datagram(u, body) if u.session is s else None)

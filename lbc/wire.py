@@ -4,9 +4,12 @@ Pure functions only. Decoders raise ``ValueError`` on malformed input.
 """
 from __future__ import annotations
 
+import hmac
 import struct
 
 import msgpack
+
+from lbc import crypto
 
 # --- packet types (first byte of every datagram) ---------------------------------
 PT_HS_INIT = 0x01
@@ -32,7 +35,15 @@ CLOSE_REPLACED = 1
 CLOSE_TIMEOUT = 2
 CLOSE_REJECTED = 3
 
+CLOSE_OVERFLOW = 4
+
 MAX_VARINT_BYTES = 10  # enough for any u64
+
+# Largest datagram a receiver accepts, whatever its own profile's MTU (peers may use a
+# different profile). Larger datagrams are dropped before any processing.
+MAX_DATAGRAM = 1500
+MAC1_LEN = crypto.MAC1_LEN
+MAX_BEACON = 1200       # well above any sane beacon; keeps decode cheap
 
 
 # --- varint (unsigned LEB128) --------------------------------------------------------
@@ -74,15 +85,27 @@ def varint_len(n: int) -> int:
 
 
 # --- packet headers -----------------------------------------------------------------
-def encode_hs_init(sender_sid: int, noise_msg: bytes) -> bytes:
-    return struct.pack(">BH", PT_HS_INIT, sender_sid) + noise_msg
+def encode_hs_init(sender_sid: int, noise_msg: bytes, mac1_key: bytes) -> bytes:
+    """``type | sender_sid | noise_msg1 | mac1`` (SPEC §4.1). ``mac1_key`` comes from
+    ``crypto.mac1_key(psk, server_pubkey)``."""
+    head = struct.pack(">BH", PT_HS_INIT, sender_sid) + noise_msg
+    return head + crypto.mac1(mac1_key, head)
+
+
+def check_hs_init_mac1(pkt: bytes, mac1_key: bytes) -> bool:
+    """Constant-time check of the trailing mac1 of an HS_INIT. Cheap (one BLAKE2s), so the
+    responder runs it before any DH or allocation."""
+    if len(pkt) < 3 + MAC1_LEN or pkt[0] != PT_HS_INIT:
+        return False
+    return hmac.compare_digest(crypto.mac1(mac1_key, pkt[:-MAC1_LEN]), pkt[-MAC1_LEN:])
 
 
 def decode_hs_init(pkt: bytes) -> tuple[int, bytes]:
-    if len(pkt) < 3 or pkt[0] != PT_HS_INIT:
+    """Returns ``(sender_sid, noise_msg1)``. Does *not* verify mac1 (``check_hs_init_mac1``)."""
+    if len(pkt) < 3 + MAC1_LEN or pkt[0] != PT_HS_INIT:
         raise ValueError("not an HS_INIT packet")
     (sid,) = struct.unpack_from(">H", pkt, 1)
-    return sid, pkt[3:]
+    return sid, pkt[3:-MAC1_LEN]
 
 
 def encode_hs_resp(sender_sid: int, receiver_sid: int, noise_msg: bytes) -> bytes:
@@ -121,8 +144,11 @@ def encode_beacon(ver: int, port: int, server_pubkey: bytes, name: str, open_: b
 def decode_beacon(pkt: bytes) -> tuple[int, int, bytes, str, bool]:
     if len(pkt) < 6 or pkt[0] != PT_BEACON or pkt[1:5] != BEACON_MAGIC:
         raise ValueError("not a BEACON packet")
+    if len(pkt) > MAX_BEACON:
+        raise ValueError("beacon too large")
     try:
-        v = msgpack.unpackb(pkt[5:], raw=False)
+        v = msgpack.unpackb(pkt[5:], raw=False, max_array_len=16, max_map_len=0,
+                            max_str_len=MAX_BEACON, max_bin_len=64, max_ext_len=0)
     except Exception as e:  # msgpack raises a variety of exceptions
         raise ValueError(f"bad beacon body: {e}") from None
     if (not isinstance(v, list) or len(v) < 5 or not isinstance(v[0], int)

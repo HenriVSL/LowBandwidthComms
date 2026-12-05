@@ -66,6 +66,20 @@ def blake2s(data: bytes) -> bytes:
     return hashlib.blake2s(data, digest_size=32).digest()
 
 
+MAC1_LEN = 16
+MAC1_LABEL = b"mac1----"
+
+
+def mac1_key(psk: bytes, responder_pub: bytes) -> bytes:
+    """Key for the HS_INIT ``mac1`` field (SPEC §4.1): BLAKE2s("mac1----" || psk || server_pub)."""
+    return blake2s(MAC1_LABEL + psk + responder_pub)
+
+
+def mac1(key: bytes, data: bytes) -> bytes:
+    """Keyed BLAKE2s-128 over ``data`` (all HS_INIT bytes before the mac)."""
+    return hashlib.blake2s(data, digest_size=MAC1_LEN, key=key).digest()
+
+
 def hmac_hash(key: bytes, data: bytes) -> bytes:
     return hmac.new(key, data, hashlib.blake2s).digest()   # BLAKE2s block length 64
 

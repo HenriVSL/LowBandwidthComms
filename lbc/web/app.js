@@ -42,6 +42,24 @@ function toast(text, kind = '') {
 }
 const userName = (uid) => isMe(uid) ? (S.me.name || 'me') : (S.users.get(Number(uid))?.name ?? `#${uid}`);
 const shortFp = (fp) => (fp || '').split('-').slice(0, 2).join('');
+// Display names shared by two or more online users: those get their short fingerprint shown
+// next to the name so one cannot impersonate another by picking the same name.
+let dupNames = new Set();
+function updateDupNames() {
+  const seen = new Set(); dupNames = new Set();
+  for (const u of S.users.values()) {
+    if (!u.online && !isMe(u.uid)) continue;
+    const n = isMe(u.uid) ? (S.me.name || u.name) : u.name;
+    if (seen.has(n)) dupNames.add(n); else seen.add(n);
+  }
+}
+const fpOf = (uid) => isMe(uid) ? S.me.fp : S.users.get(Number(uid))?.fp;
+// name as an isolated <bdi>, plus the short fingerprint when the name is ambiguous
+function nameEl(uid, name = userName(uid)) {
+  const fp = fpOf(uid);
+  return [h('bdi', { class: 'uname', dir: 'auto' }, name),
+    dupNames.has(name) && fp ? h('span', { class: 'fptag mono', title: fp }, shortFp(fp)) : null];
+}
 const fmtBps = (b) => b == null ? '–' : b >= 10000 ? `${(b / 1000).toFixed(0)}k` : b >= 1000 ? `${(b / 1000).toFixed(1)}k` : `${Math.round(b)}`;
 const pad = (n) => String(n).padStart(2, '0');
 const fmtTime = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -84,7 +102,7 @@ function handle(m) {
     case 'snapshot': applySnapshot(m); break;
     case 'conn':
       if (m.conn) S.conn = m.conn;
-      if (m.me) S.me = m.me;
+      if (m.me) { S.me = m.me; updateDupNames(); }
       if (S.conn.state !== 'connecting') S.fromScreen = false;
       if (S.conn.state !== 'connected') { S.pttHeld = false; }
       msgDirty = true; break;
@@ -137,6 +155,7 @@ function normFloors(f) {
 }
 function setUsers(list) {
   S.users = new Map((list || []).map((u) => [Number(u.uid), u]));
+  updateDupNames();
   msgDirty = true;
 }
 function setChannels(list) {
@@ -361,9 +380,10 @@ function renderSidebar() {
     .sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
   $('userList').replaceChildren(...users.map((u) => {
     const conv = `u:${u.uid}`;
+    const dup = u.online && dupNames.has(u.name);
     return h('li', { class: S.cur === conv ? 'active' : '', onclick: () => selectConv(conv), title: u.fp },
-      h('span', { class: `dot ${u.online ? 'on' : 'off'}` }), h('span', { class: 'name' }, u.name), badge(conv),
-      h('span', { class: 'meta mono' }, shortFp(u.fp)));
+      h('span', { class: `dot ${u.online ? 'on' : 'off'}` }), h('span', { class: 'name' }, h('bdi', { dir: 'auto' }, u.name)), badge(conv),
+      h('span', { class: `meta mono${dup ? ' dup' : ''}`, title: dup ? 'Another online user has the same name - check the fingerprint' : u.fp }, shortFp(u.fp)));
   }));
 }
 
@@ -451,9 +471,9 @@ function renderMessages() {
     const own = isMe(m.from), u = S.users.get(Number(m.from));
     frag.append(h('div', { class: `msg${own ? ' own' : ''}${m.pending ? ' pending' : ''}${cont ? ' cont' : ''}`, title: cont ? d.toLocaleString() : null },
       cont ? null : h('div', { class: 'mhead' },
-        h('span', { class: 'who', title: u?.fp || (own ? S.me.fp : '') }, userName(m.from)),
+        h('span', { class: 'who', title: u?.fp || (own ? S.me.fp : '') }, nameEl(m.from)),
         h('time', { title: d.toLocaleString() }, fmtTime(d))),
-      h('div', { class: 'mbody' }, m.text,
+      h('div', { class: 'mbody', dir: 'auto' }, m.text,
         m.pending ? h('span', { class: 'clock', title: 'Queued - waiting for server ack' }) : null)));
     prev = m;
   }

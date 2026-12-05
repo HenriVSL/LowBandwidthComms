@@ -17,17 +17,18 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import ipaddress
 import logging
 import secrets
 import socket
 import struct
 import time
 from bisect import insort
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, replace as _dc_replace
 from typing import Callable
 
-from lbc import crypto, wire
+from lbc import crypto, identity, wire
 
 log = logging.getLogger(__name__)
 
@@ -35,16 +36,48 @@ IP_UDP_OVERHEAD = 28
 TAG_LEN = 16
 MAX_COUNTER = 2**48
 SACK_BITS = 128           # max bits in an ACK's sack field; also caps the in-flight seq range
-RCV_LIMIT = 4096          # receiver accepts seq < cum + RCV_LIMIT
-MAX_MESSAGE = 1 << 20     # largest reassembled reliable message accepted (bytes)
+# Receiver accepts seq < cum + RCV_LIMIT. A correct sender keeps snd_nxt - snd_una < SACK_BITS
+# and snd_una <= the receiver's cum, so it never sends beyond this.
+RCV_LIMIT = SACK_BITS
+RCV_BUF_MAX = SACK_BITS * wire.MAX_DATAGRAM   # bytes of out-of-order REL data buffered per session
+MAX_MESSAGE = 260 * 1024  # largest reassembled reliable message accepted (>= messages.MAX_MESSAGE_SIZE + 1)
 ACK_RESERVE = 12          # room kept next to a full REL fragment for a typical piggybacked ACK
 VOICE_QUEUE_MAX = 256
+CTRL_QUEUE_MAX = 8        # queued PING frames (PONGs use a single coalesced slot)
+QUEUE_ENTRY_COST = 64     # bytes charged per queued message/fragment against max_queue_bytes
 MIN_FIRST_FRAGMENT = 48   # don't start a message in a datagram with less room than this
+MAX_HELLO = 256           # hello bytes in HS_INIT (SPEC §4.2); larger ones are dropped
+MAX_RESPONSE = 512        # response bytes in HS_RESP
+MSG1_MIN = crypto.HandshakeIKpsk2.MSG1_OVERHEAD + 8     # noise msg1 with empty hello
+MSG2_MIN = crypto.HandshakeIKpsk2.MSG2_OVERHEAD
 
 CLOSE_REASONS = {wire.CLOSE_NORMAL: "closed", wire.CLOSE_REPLACED: "replaced",
-                 wire.CLOSE_TIMEOUT: "timeout", wire.CLOSE_REJECTED: "rejected"}
+                 wire.CLOSE_TIMEOUT: "timeout", wire.CLOSE_REJECTED: "rejected",
+                 wire.CLOSE_OVERFLOW: "overflow"}
 REASON_CODES = {"replaced": wire.CLOSE_REPLACED, "timeout": wire.CLOSE_TIMEOUT,
-                "rejected": wire.CLOSE_REJECTED}
+                "rejected": wire.CLOSE_REJECTED, "overflow": wire.CLOSE_OVERFLOW}
+
+_last_hs_ts = 0           # process-wide: HS_INIT timestamps strictly increase within a process
+
+
+def _next_hs_ts() -> int:
+    global _last_hs_ts
+    _last_hs_ts = max(int(time.time() * 1000), _last_hs_ts + 1)
+    return _last_hs_ts
+
+
+def _ip_key(host):
+    """Rate-limit / pending-cap key for a source address: the IPv4 address, or the /64 of
+    an IPv6 address (one host usually owns a whole /64)."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return ("v6", int(ip) >> 64)
+    return host
 
 
 # --------------------------------------------------------------------------------------
@@ -115,6 +148,15 @@ class Endpoint:
     hs_retry_base = 1.0      # first handshake retry after this many seconds (doubles, cap rto_max)
     hs_rate = 5.0            # handshakes / s accepted per source IP (token bucket) ...
     hs_burst = 20.0          # ... with this burst
+    max_hs_buckets = 65536   # rate-limit buckets kept (least recently used dropped first)
+    # Per-session cap on unsent reliable data (+ QUEUE_ENTRY_COST per queued message); beyond
+    # it the session is closed with CLOSE(overflow). Sized above the worst legitimate burst:
+    # a full sync of 500 incompressible 8 KB events plus 256 KiB user/channel lists (~4.6 MB).
+    max_queue_bytes = 8 * 1024 * 1024
+    max_pending = 1024       # unconfirmed responder sessions, in total ...
+    max_pending_per_ip = 8   # ... and per source IP (IPv6: per /64); the oldest is evicted
+    pending_timeout: float | None = None   # None: max(10 s, 8 * profile.rto_initial)
+    max_ts_entries = 10000   # anti-replay timestamps remembered (least recently confirmed dropped)
 
     def __init__(self, static_priv: bytes, profile: LinkProfile, psk: bytes | None):
         self.static_priv = static_priv
@@ -130,9 +172,14 @@ class Endpoint:
         self._sessions: dict[int, Session] = {}       # local sid -> session (incl. pending)
         self._attempts: dict[int, _Attempt] = {}      # local sid -> outstanding HS_INIT
         self._by_key: dict[bytes, Session] = {}       # confirmed responder sessions
-        self._last_ts: dict[bytes, int] = {}          # anti-replay: peer static -> last ts
-        self._hs_buckets: dict[str, list[float]] = {}
-        self._last_sent_ts = 0
+        # anti-replay: peer static -> ts of its last *confirmed* handshake (LRU order)
+        self._last_ts: OrderedDict[bytes, int] = OrderedDict()
+        self._hs_buckets: OrderedDict[object, list[float]] = OrderedDict()   # LRU order
+        self._pending: OrderedDict[int, Session] = OrderedDict()            # sid -> pending, oldest first
+        self._pending_by_ip: dict[object, list[Session]] = {}
+        self._pending_by_key: dict[bytes, list[Session]] = {}
+        self._mac1_cache: tuple[bytes, bytes] | None = None                  # (psk, mac1 key)
+        self._ts_warn_at = float("-inf")
         self.closed = False
 
     @classmethod
@@ -199,6 +246,9 @@ class Endpoint:
         """
         if self.closed:
             raise ConnectionError("endpoint closed")
+        hello = bytes(hello)
+        if len(hello) > MAX_HELLO or (hello and hello[0] & 0x01):
+            raise ValueError(f"hello must be <= {MAX_HELLO} bytes and uncompressed (SPEC §4.2)")
         profile = profile or self.profile
         addr = await self._resolve(addr)
         fut = self._loop.create_future()
@@ -229,16 +279,14 @@ class Endpoint:
     def _start_attempt(self, addr, server_pubkey, psk, hello, profile, fut, sids) -> None:
         sid = self._alloc_sid()
         hs = crypto.HandshakeIKpsk2(True, self.static_priv, psk, rs=server_pubkey)
-        ts = max(int(time.time() * 1000), self._last_sent_ts + 1)
-        self._last_sent_ts = ts
-        msg1 = hs.write_message1(struct.pack(">Q", ts) + hello)
+        msg1 = hs.write_message1(struct.pack(">Q", _next_hs_ts()) + hello)
         self._attempts[sid] = _Attempt(sid, hs, addr, server_pubkey, profile, fut, self._loop.time())
         sids.append(sid)
-        self._sendto(wire.encode_hs_init(sid, msg1), addr)
+        self._sendto(wire.encode_hs_init(sid, msg1, crypto.mac1_key(psk, server_pubkey)), addr)
 
     # ---- packet dispatch --------------------------------------------------------------
     def _on_packet(self, data: bytes, addr: tuple) -> None:
-        if self.closed or not data:
+        if self.closed or not data or len(data) > wire.MAX_DATAGRAM:
             return
         try:
             t = data[0]
@@ -259,25 +307,52 @@ class Endpoint:
         except Exception:
             log.exception("error handling packet from %s", addr)
 
-    def _hs_allowed(self, ip: str) -> bool:
+    def _hs_allowed(self, key) -> bool:
         now = self._loop.time()
-        b = self._hs_buckets.get(ip)
+        buckets = self._hs_buckets
+        b = buckets.pop(key, None)
+        # Drop least-recently-used buckets that have refilled completely (equivalent to no
+        # bucket), and the oldest ones beyond max_hs_buckets. Each bucket is removed at most
+        # once per insertion, so this is amortised O(1) per packet.
+        refill = self.hs_burst / self.hs_rate if self.hs_rate > 0 else float("inf")
+        while buckets:
+            k0, b0 = next(iter(buckets.items()))
+            if now - b0[1] < refill and len(buckets) < self.max_hs_buckets:
+                break
+            del buckets[k0]
         if b is None:
-            if len(self._hs_buckets) > 4096:   # forget sources whose bucket is full again
-                self._hs_buckets = {k: v for k, v in self._hs_buckets.items()
-                                    if v[0] + (now - v[1]) * self.hs_rate < self.hs_burst}
-            b = self._hs_buckets[ip] = [self.hs_burst, now]
+            b = [self.hs_burst, now]
         b[0] = min(self.hs_burst, b[0] + (now - b[1]) * self.hs_rate)
         b[1] = now
+        buckets[key] = b
         if b[0] < 1.0:
             return False
         b[0] -= 1.0
         return True
 
+    def _mac1_key(self) -> bytes:
+        if self._mac1_cache is None or self._mac1_cache[0] != self.psk:
+            self._mac1_cache = (self.psk, crypto.mac1_key(self.psk, self.static_pub))
+        return self._mac1_cache[1]
+
+    def _pending_ttl(self) -> float:
+        if self.pending_timeout is not None:
+            return self.pending_timeout
+        return max(10.0, 8 * self.profile.rto_initial)
+
     def _on_hs_init(self, data: bytes, addr: tuple) -> None:
         if self.psk is None:
             return
-        if not self._hs_allowed(addr[0]):
+        # Cheap checks first: size bounds, then mac1 (one keyed BLAKE2s). Only a PSK holder
+        # gets past this point, so nothing below (DH, allocation, rate-limit state, the
+        # app's on_handshake) is reachable by someone who only knows the server key.
+        n = len(data) - 3 - wire.MAC1_LEN
+        if not MSG1_MIN <= n <= MSG1_MIN + MAX_HELLO:
+            return
+        if not wire.check_hs_init_mac1(data, self._mac1_key()):
+            return
+        ipkey = _ip_key(addr[0])
+        if not self._hs_allowed(ipkey):
             log.debug("handshake rate limit hit for %s", addr[0])
             return
         sender_sid, msg1 = wire.decode_hs_init(data)
@@ -289,11 +364,18 @@ class Endpoint:
             return
         (ts,) = struct.unpack(">Q", payload[:8])
         hello = payload[8:]
-        peer = hs.rs
-        if ts <= self._last_ts.get(peer, -1):
-            log.info("rejected replayed/stale HS_INIT from %s", addr)
+        if hello and hello[0] & 0x01:
+            log.debug("dropped HS_INIT from %s: compressed hello", addr)
             return
-        self._last_ts[peer] = ts
+        peer = hs.rs
+        last = self._last_ts.get(peer)
+        if last is not None and ts <= last:
+            self._warn_stale_ts(peer, addr, last - ts)
+            return
+        for p in self._pending_by_key.get(peer, ()):
+            if ts == p._hs_ts:           # same msg1 again (network duplicate or replay)
+                log.debug("dropped duplicate HS_INIT from %s", addr)
+                return
         resp = b""
         if self.on_handshake is not None:
             try:
@@ -301,20 +383,65 @@ class Endpoint:
             except HandshakeRejected as e:
                 log.info("handshake from %s rejected: %s", addr, e)
                 return
+        if len(resp) > MAX_RESPONSE:
+            log.error("on_handshake response is %d bytes (max %d); dropping handshake",
+                      len(resp), MAX_RESPONSE)
+            return
+        self._make_pending_room(ipkey)
         sid = self._alloc_sid()
         msg2 = hs.write_message2(resp)
         send_k, recv_k = hs.transport_keys()
         s = Session(self, local_sid=sid, remote_sid=sender_sid, send_key=send_k, recv_key=recv_k,
                     peer_pubkey=peer, peer_addr=addr, profile=self.profile, initiator=False, hello=hello)
+        s._hs_ts = ts
+        s._ip_key = ipkey
         self._sessions[sid] = s
+        self._pending[sid] = s
+        self._pending_by_ip.setdefault(ipkey, []).append(s)
+        self._pending_by_key.setdefault(peer, []).append(s)
         self._sendto(wire.encode_hs_resp(sid, sender_sid, msg2), addr)
         s._hs_resp_sent = self._loop.time()
         s._kick()
+
+    def _warn_stale_ts(self, peer: bytes, addr: tuple, behind_ms: int) -> None:
+        now = self._loop.time()
+        if now - self._ts_warn_at < 5.0:          # replays must not flood the log
+            log.debug("rejected stale HS_INIT from %s", addr)
+            return
+        self._ts_warn_at = now
+        log.warning("rejected HS_INIT from %s (key %s): timestamp is %.3f s behind its last "
+                    "accepted handshake -- a replay, or the client's clock went backwards (it "
+                    "is refused until its clock passes that point or the server restarts)",
+                    addr, identity.fingerprint(peer), behind_ms / 1000)
+
+    def _make_pending_room(self, ipkey) -> None:
+        lst = self._pending_by_ip.get(ipkey)
+        if lst and len(lst) >= self.max_pending_per_ip:
+            log.debug("pending handshake limit for %s: evicting the oldest", ipkey)
+            lst[0]._discard()
+        while self._pending and len(self._pending) >= self.max_pending:
+            next(iter(self._pending.values()))._discard()
+
+    def _unpend(self, s: "Session") -> None:
+        if self._pending.get(s.local_sid) is not s:
+            return
+        del self._pending[s.local_sid]
+        for d, k in ((self._pending_by_ip, s._ip_key), (self._pending_by_key, s.peer_pubkey)):
+            lst = d.get(k)
+            if lst is not None:
+                try:
+                    lst.remove(s)
+                except ValueError:
+                    pass
+                if not lst:
+                    del d[k]
 
     def _on_hs_resp(self, data: bytes, addr: tuple) -> None:
         sender_sid, receiver_sid, msg2 = wire.decode_hs_resp(data)
         att = self._attempts.get(receiver_sid)
         if att is None or att.fut.done() or sender_sid == 0:
+            return
+        if not MSG2_MIN <= len(msg2) <= MSG2_MIN + MAX_RESPONSE:
             return
         hs = copy.deepcopy(att.hs)       # a forged/garbled HS_RESP must not spoil the attempt
         payload = hs.read_message2(msg2)
@@ -334,10 +461,15 @@ class Endpoint:
     def _confirm(self, session: "Session") -> None:
         """Responder session got its first valid DATA (key confirmation)."""
         peer = session.peer_pubkey
-        for other in list(self._sessions.values()):
-            if (other is not session and other._pending and other.peer_pubkey == peer
-                    and other._created <= session._created):
+        self._unpend(session)
+        for other in list(self._pending_by_key.get(peer, ())):
+            if other._created <= session._created:
                 other._discard()
+        # commit the anti-replay timestamp only now: unconfirmed handshakes leave no state
+        prev = self._last_ts.pop(peer, None)
+        self._last_ts[peer] = session._hs_ts if prev is None else max(prev, session._hs_ts)
+        while len(self._last_ts) > self.max_ts_entries:
+            self._last_ts.popitem(last=False)
         old = self._by_key.get(peer)
         self._by_key[peer] = session
         if old is not None and old is not session and not old.closed:
@@ -349,6 +481,7 @@ class Endpoint:
                 log.exception("on_session callback failed")
 
     def _remove(self, session: "Session") -> None:
+        self._unpend(session)
         if self._sessions.get(session.local_sid) is session:
             del self._sessions[session.local_sid]
         if self._by_key.get(session.peer_pubkey) is session:
@@ -397,6 +530,8 @@ class Session:
     def __init__(self, ep: Endpoint, *, local_sid: int, remote_sid: int, send_key: bytes,
                  recv_key: bytes, peer_pubkey: bytes, peer_addr: tuple, profile: LinkProfile,
                  initiator: bool, hello: bytes = b""):
+        if profile.mtu > wire.MAX_DATAGRAM:          # peers drop anything larger
+            profile = profile.replace(mtu=wire.MAX_DATAGRAM)
         self._ep = ep
         self._loop = ep._loop
         self.local_sid = local_sid
@@ -411,8 +546,12 @@ class Session:
         self.on_close: Callable[[str], None] | None = None
         self._on_message: Callable[[bytes], None] | None = None
         self._msg_buffer: list[bytes] = []
+        self._msg_buffer_bytes = 0
         self._hello = hello
         self._pending = not initiator          # responder: until first valid DATA
+        self._hs_ts = 0                        # responder: HS_INIT timestamp (committed on confirm)
+        self._ip_key = None                    # responder: pending-cap key of the source
+        self._overflow = False
         self._tx = crypto.PacketCipher(send_key)
         self._rx = crypto.PacketCipher(recv_key)
         self._replay = crypto.ReplayWindow(2048)
@@ -446,15 +585,17 @@ class Session:
         self._committed: deque[_Pkt] = deque() # fragments with seq, never sent yet
         self._normal: deque[bytes] = deque()
         self._bulk: deque[bytes] = deque()
-        self._queued_bytes = 0
+        self._queued_bytes = 0                 # bytes in _normal + _bulk + _committed
         self._retx: list[int] = []             # sorted seqs to retransmit
         self._voice: deque[tuple[float, bytes]] = deque()
         self._ctrl: deque[bytes] = deque()
+        self._pong_id: int | None = None       # coalesced: only the latest PING is answered
         self._ping_id = 0
         self._pings: dict[int, float] = {}
         # receiver
         self._rcv_cum = 0
         self._rcv_buf: dict[int, tuple[int, bytes]] = {}
+        self._rcv_buf_bytes = 0
         self._partial: list[bytes] = []
         self._hs_resp_sent: float | None = None         # responder: when HS_RESP went out
         self._partial_len = 0
@@ -486,6 +627,7 @@ class Session:
         self._on_message = cb
         if cb is not None and self._msg_buffer:
             buf, self._msg_buffer = self._msg_buffer, []
+            self._msg_buffer_bytes = 0
             for m in buf:
                 self._deliver(m)
 
@@ -495,13 +637,33 @@ class Session:
 
     def send(self, data: bytes, bulk: bool = False) -> None:
         """Queue a reliable, ordered message (any size; fragmented as needed)."""
-        if self.closed:
+        if self.closed or self._overflow:
             log.debug("send on closed session ignored")
             return
         data = bytes(data)
         (self._bulk if bulk else self._normal).append(data)
         self._queued_bytes += len(data)
+        entries = len(self._normal) + len(self._bulk) + len(self._committed)
+        if self._queued_bytes + QUEUE_ENTRY_COST * entries > self._ep.max_queue_bytes:
+            self._on_overflow("send queue")
+            return
         self._kick()
+
+    def _on_overflow(self, what: str) -> None:
+        """A queue outgrew ``Endpoint.max_queue_bytes``: free it and close the session (from
+        the event loop, so callbacks never re-enter the caller of ``send``)."""
+        if self._overflow:
+            return
+        log.warning("session %d (%s): %s over %d bytes, closing", self.local_sid,
+                    identity.fingerprint(self.peer_pubkey), what, self._ep.max_queue_bytes)
+        self._overflow = True
+        self._normal.clear()
+        self._bulk.clear()
+        self._committed.clear()
+        self._queued_bytes = 0
+        self._msg_buffer = []
+        self._msg_buffer_bytes = 0
+        self._loop.call_soon(self.close, "overflow")
 
     def send_datagram(self, data: bytes, max_age: float = 0.5) -> bool:
         """Queue an unreliable VOICE datagram; dropped if not sent within ``max_age`` s."""
@@ -547,7 +709,7 @@ class Session:
                 sample = min(1.0, max(0.0, 1.0 - (self.rx_packets - rxp0) / expected))
                 self._loss = 0.6 * self._loss + 0.4 * sample
             self._st = (now, self._tx_wire, self._rx_wire, self._rx_max_counter, self.rx_packets)
-        unsent = self._queued_bytes + sum(len(p.data) for p in self._committed)
+        unsent = self._queued_bytes
         return {
             "rtt_ms": round(self.srtt * 1000, 1) if self.srtt is not None else 0.0,
             "rttvar_ms": round(self.rttvar * 1000, 1) if self.rttvar is not None else 0.0,
@@ -584,11 +746,12 @@ class Session:
         if self.closed:
             return
         now = self._loop.time()
-        if now - self._last_recv >= self.profile.session_timeout:
-            if self._pending:
+        if self._pending:
+            if now - self._created >= self._ep._pending_ttl():
                 self._discard()
-            else:
-                self.close("timeout")
+                return
+        elif now - self._last_recv >= self.profile.session_timeout:
+            self.close("timeout")
             return
         stalled = False
         if not self._pending:
@@ -620,9 +783,9 @@ class Session:
         self._timer = self._loop.call_at(when, self._on_timer)
 
     def _next_wake(self, now: float, stalled: bool) -> float:
-        t = self._last_recv + self.profile.session_timeout
         if self._pending:
-            return t
+            return max(self._created + self._ep._pending_ttl(), now + 0.0005)
+        t = self._last_recv + self.profile.session_timeout
         t = min(t, self._last_send + self.profile.keepalive)
         pace = now + self._pacing_wait(now)
         if not stalled and self._has_sendable(now):
@@ -639,7 +802,7 @@ class Session:
     def _has_sendable(self, now: float) -> bool:
         if self._pending:
             return False
-        if self._ctrl or self._retx or self._voice:
+        if self._ctrl or self._retx or self._voice or self._pong_id is not None:
             return True
         if (self._committed or self._normal or self._bulk) and self._can_send_new(False):
             return True
@@ -709,6 +872,12 @@ class Session:
         parts: list[bytes] = []
         dgram = self._send_counter
         has_rel = False
+        if self._pong_id is not None:
+            f = wire.pong_frame(self._pong_id)
+            if len(f) <= budget:
+                parts.append(f)
+                budget -= len(f)
+                self._pong_id = None
         while self._ctrl and len(self._ctrl[0]) <= budget:
             f = self._ctrl.popleft()
             parts.append(f)
@@ -760,14 +929,13 @@ class Session:
                 avail = budget - (1 + 2 + wire.varint_len(self._next_seq + 1) + 1)
                 if avail < min(len(q[0]), MIN_FIRST_FRAGMENT):
                     break
-                data = q.popleft()
-                self._queued_bytes -= len(data)
-                self._commit(data, avail)
+                self._commit(q.popleft(), avail)
             p = self._committed[0]
             f = p.frame()
             if len(f) > budget:
                 break
             self._committed.popleft()
+            self._queued_bytes -= len(p.data)
             p.sent = now
             p.dgram = dgram
             p.tx_count = 1
@@ -794,6 +962,8 @@ class Session:
         return wire.ack_frame(cum, sack, delay_ms)
 
     def _queue_ping(self, now: float) -> None:
+        if len(self._ctrl) >= CTRL_QUEUE_MAX:
+            return
         self._ping_id += 1
         self._pings[self._ping_id] = now
         if len(self._pings) > 16:
@@ -931,7 +1101,7 @@ class Session:
                         except Exception:
                             log.exception("on_datagram callback failed")
                 elif ftype == wire.F_PING:
-                    self._ctrl.append(wire.pong_frame(wire.parse_varint_body(body)))
+                    self._pong_id = wire.parse_varint_body(body)    # answer the latest only
                 elif ftype == wire.F_PONG:
                     sent = self._pings.pop(wire.parse_varint_body(body), None)
                     if sent is not None:
@@ -953,12 +1123,16 @@ class Session:
             return
         if seq >= self._rcv_cum + RCV_LIMIT:
             return
+        if seq != self._rcv_cum and self._rcv_buf_bytes + len(data) > RCV_BUF_MAX:
+            return                       # not buffered, not SACKed: the sender will retransmit
         self._rcv_buf[seq] = (flags, data)
+        self._rcv_buf_bytes += len(data)
         if seq != self._rcv_cum:
             self._ack_immediate = True                          # gap / out of order
         else:
             while self._rcv_cum in self._rcv_buf:
                 fl, d = self._rcv_buf.pop(self._rcv_cum)
+                self._rcv_buf_bytes -= len(d)
                 self._rcv_cum += 1
                 self._partial.append(d)
                 self._partial_len += len(d)
@@ -982,6 +1156,9 @@ class Session:
     def _deliver(self, msg: bytes) -> None:
         if self._on_message is None:
             self._msg_buffer.append(msg)
+            self._msg_buffer_bytes += len(msg) + QUEUE_ENTRY_COST
+            if self._msg_buffer_bytes > self._ep.max_queue_bytes:
+                self._on_overflow("receive buffer")
             return
         try:
             self._on_message(msg)
@@ -997,6 +1174,13 @@ class Session:
         self._ep._remove(self)
         self._voice.clear()
         self._ctrl.clear()
+        self._pong_id = None
+        self._normal.clear()
+        self._bulk.clear()
+        self._committed.clear()
+        self._rcv_buf.clear()
+        self._rcv_buf_bytes = 0
+        self._partial = []
 
     def _shutdown(self, reason: str) -> None:
         if self.closed:

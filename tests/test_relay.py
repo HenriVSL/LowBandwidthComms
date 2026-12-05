@@ -218,9 +218,10 @@ async def test_dm_visibility_and_sync(env):
     a.clear()
     a.send([M.C_SEND, 7, M.TARGET_DM, b.uid, "x" * 2001])
     assert (await a.wait_code(M.S_ERROR))[1] == 400
-    # a fresh full sync by carol still doesn't include the DM
+    # a fresh full sync by carol still doesn't include the DM (an identical repeat of the
+    # session's first C_SYNC [0, 0] would be ignored, see test_sync_repeat_limits)
     c.clear()
-    await c.sync(0, 0)
+    await c.sync(relay.epoch, 0)
     assert not c.events(M.EV_MSG)
     b.clear()
     await b.sync(relay.epoch, 0)
@@ -561,6 +562,238 @@ async def test_discovery_loopback():
 
 
 # ---------------------------------------------------------------------------------------
+# abuse limits / uid reservations, driven on RelayState directly with a fake clock
+class FakeSrvSession:
+    def __init__(self, pub):
+        self.peer_pubkey = pub
+        self.peer_addr = ("10.9.9.9", 1)
+        self.closed = False
+        self.close_reason = None
+        self.sent: list[list] = []
+        self.rate = None
+
+    def send(self, data, bulk=False):
+        self.sent.append(M.decode(data))
+
+    def send_datagram(self, data, max_age=0.5):
+        return True
+
+    def set_rate(self, bps):
+        self.rate = bps
+
+    def close(self, reason=""):
+        self.closed = True
+        self.close_reason = reason
+
+    def codes(self, code):
+        return [m for m in self.sent if m[0] == code]
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def make_state(**kw):
+    from lbc.server.relay import RelayState
+    kw.setdefault("profile", FAST)
+    st = RelayState(RelayConfig(static_priv=identity.generate_private_key(), psk=PSK, **kw))
+    st.clock = Clock()
+    return st
+
+
+def hello(name="x", down=0):
+    return M.encode_hello(name, down)
+
+
+def join_user(st, name="u", priv=None, sync=True, down=0):
+    pub = identity.public_key(priv or identity.generate_private_key())
+    _, uid, _ = M.decode_welcome(st.handshake(pub, hello(name, down)))
+    sess = FakeSrvSession(pub)
+    user = st.connected(sess, hello(name, down))
+    assert user is not None and user.uid == uid
+    if sync:
+        st.message(user, M.encode([M.C_SYNC, 0, 0]))
+    sess.sent.clear()
+    return user, sess
+
+
+def test_uid_only_reserved_until_session_confirmed():
+    st = make_state(pending_ttl=10.0, max_pending=3)
+    pub = identity.public_key(identity.generate_private_key())
+    _, uid, _ = M.decode_welcome(st.handshake(pub, hello()))
+    assert pub not in st._uids and not st.users          # nothing allocated yet
+    _, uid2, _ = M.decode_welcome(st.handshake(pub, hello()))
+    assert uid2 == uid                                   # handshake retry: same reservation
+    user = st.connected(FakeSrvSession(pub), hello("alice"))
+    assert user.uid == uid and st._uids[pub] == uid and pub not in st._reserved
+    # a known key always gets its existing uid
+    assert M.decode_welcome(st.handshake(pub, hello()))[1] == uid
+    assert pub not in st._reserved
+    # unconfirmed handshakes: bounded, oldest evicted, expire
+    pubs = [identity.public_key(identity.generate_private_key()) for _ in range(5)]
+    uids = [M.decode_welcome(st.handshake(p, hello()))[1] for p in pubs]
+    assert len(set(uids) | {uid}) == 6                   # uids never reused
+    assert list(st._reserved) == pubs[2:] and len(st.users) == 1
+    st.clock.t += 11
+    other = identity.public_key(identity.generate_private_key())
+    st.handshake(other, hello())
+    assert list(st._reserved) == [other]
+    # a session confirmed after its reservation expired is closed, not given a wrong uid
+    late = FakeSrvSession(pubs[4])
+    assert st.connected(late, hello()) is None
+    assert late.closed and late.close_reason == "rejected" and pubs[4] not in st._uids
+
+
+def test_user_cap_prunes_unreferenced_offline_users():
+    st = make_state(max_users=3)
+    a, sa = join_user(st, "alice")
+    b, sb = join_user(st, "bob")
+    d, sd = join_user(st, "dave", sync=False)            # confirmed, never synced
+    st.disconnected(sb)
+    st.disconnected(sd)
+    # full: a new identity prunes dave (offline, never synced, no messages)
+    e_pub = identity.public_key(identity.generate_private_key())
+    st.handshake(e_pub, hello())
+    assert d.uid not in st.users and d.pubkey not in st._uids
+    assert all(d.uid not in ch.members for ch in st.channels.values())
+    assert st.connected(FakeSrvSession(e_pub), hello("eve")) is not None
+    # full again; bob is offline but a synced channel member -> kept, new key refused
+    from lbc.transport import HandshakeRejected
+    with pytest.raises(HandshakeRejected):
+        st.handshake(identity.public_key(identity.generate_private_key()), hello())
+    # a known key still gets in, with its old uid
+    assert M.decode_welcome(st.handshake(b.pubkey, hello()))[1] == b.uid
+    assert st.connected(FakeSrvSession(b.pubkey), hello("bob")).uid == b.uid
+
+
+def test_message_rate_limit_429_once_per_second():
+    st = make_state(msg_rate=2.0, msg_burst=5.0, error_burst=100)
+    u, s = join_user(st)            # C_SYNC used one token
+    for _ in range(10):
+        st.message(u, M.encode([M.C_LIST]))
+    assert len(s.codes(M.S_CHANNELS)) == 4
+    errs = s.codes(M.S_ERROR)
+    assert len(errs) == 1 and errs[0][1] == 429         # 6 refused, one 429
+    # releases are never limited (404 = the hangup was processed)
+    st.message(u, M.encode([M.C_HANGUP, 77]))
+    st.message(u, M.encode([M.C_PTT, 1, False]))
+    assert s.codes(M.S_ERROR)[-1][1] == 404
+    s.sent.clear()
+    st.clock.t += 1.0                                   # +2 tokens
+    for _ in range(3):
+        st.message(u, M.encode([M.C_LIST]))
+    assert len(s.codes(M.S_CHANNELS)) == 2
+    assert [m[1] for m in s.codes(M.S_ERROR)] == [429]
+
+
+def test_slow_ops_and_channel_creation_cap():
+    st = make_state(slow_rate=1.0, slow_burst=2.0, max_channels_per_user=2)
+    u, s = join_user(st)
+    for n in ("one", "two", "three"):
+        st.message(u, M.encode([M.C_SET_NAME, n]))
+    assert u.name == "two" and s.codes(M.S_ERROR)[-1][1] == 429
+    st.clock.t += 10
+    st.message(u, M.encode([M.C_JOIN, "a"]))
+    st.message(u, M.encode([M.C_JOIN, "b"]))
+    st.clock.t += 10
+    s.sent.clear()
+    st.message(u, M.encode([M.C_JOIN, "c"]))
+    assert s.codes(M.S_ERROR)[-1][1] == 403 and "c" not in st._chan_by_name
+    st.message(u, M.encode([M.C_JOIN, "general"]))       # joining existing channels is fine
+    st.clock.t += 10
+    v, sv = join_user(st, "v")
+    st.message(v, M.encode([M.C_JOIN, "c"]))             # the cap is per user
+    assert "c" in st._chan_by_name
+
+
+def test_sync_repeat_limits():
+    st = make_state(sync_min_interval=5.0, sync_rate=0.01, sync_burst=2.0)
+    u, s = join_user(st, sync=False)
+    done = lambda: len(s.codes(M.S_SYNC_DONE))       # noqa: E731
+    st.message(u, M.encode([M.C_SYNC, 0, 0]))
+    st.message(u, M.encode([M.C_SYNC, 0, 0]))            # identical repeat: ignored
+    assert done() == 1 and not s.codes(M.S_ERROR)
+    st.message(u, M.encode([M.C_SYNC, st.epoch, 0]))     # differs: served (bucket)
+    st.message(u, M.encode([M.C_SYNC, st.epoch, 1]))
+    assert done() == 3
+    st.message(u, M.encode([M.C_SYNC, st.epoch, 2]))     # bucket empty
+    assert done() == 3 and s.codes(M.S_ERROR)[-1][1] == 429
+    # a new session's first sync is always served
+    s2 = FakeSrvSession(u.pubkey)
+    st.handshake(u.pubkey, hello())
+    st.connected(s2, hello())
+    st.message(u, M.encode([M.C_SYNC, st.epoch, 2]))
+    assert len(s2.codes(M.S_SYNC_DONE)) == 1
+
+
+def test_error_output_capped_per_session():
+    st = make_state(error_rate=0.001, error_burst=3.0)
+    u, s = join_user(st)
+    for _ in range(10):
+        st.message(u, M.encode([M.C_HANGUP, 999]))
+    assert len(s.codes(M.S_ERROR)) == 3
+    s2 = FakeSrvSession(u.pubkey)                        # new session: fresh error budget
+    st.handshake(u.pubkey, hello())
+    st.connected(s2, hello())
+    st.message(u, M.encode([M.C_HANGUP, 999]))
+    assert len(s2.codes(M.S_ERROR)) == 1
+
+
+def test_down_bps_floor():
+    st = make_state(profile=FAST.replace(rate_bps=0))
+    u, s = join_user(st, down=50)
+    assert u.down_bps == 300 and s.rate == 300
+    st.message(u, M.encode([M.C_RATE, 0]))
+    assert u.down_bps == 0 and s.rate == 0               # 0 = no client limit
+    st.message(u, M.encode([M.C_RATE, 100]))
+    assert s.rate == 300
+    st.message(u, M.encode([M.C_RATE, 2400]))
+    assert s.rate == 2400
+
+
+def test_bidi_controls_stripped_emoji_kept():
+    from lbc.server.relay import sanitize_text
+    bidi = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c"
+    tech = "\U0001F469\u200d\U0001F4BB"                   # woman technologist (ZWJ)
+    family = "\U0001F468\u200d\U0001F469\u200d\U0001F467"
+    heart = "\u2764\ufe0f"                                # variation selector
+    flag = "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"  # tag seq
+    assert sanitize_text(f"a{bidi}b {tech}{family}{heart}{flag}\n") == f"ab {tech}{family}{heart}{flag}\n"
+    assert sanitize_name(f"ev\u202eil{tech} {flag}") == f"evil{tech} {flag}"
+    assert sanitize_name(bidi) == ""
+    st = make_state()
+    u, s = join_user(st, "x\u2067gnp.exe")
+    assert u.name == "xgnp.exe"
+    gen = st._chan_by_name["general"]
+    st.message(u, M.encode([M.C_SEND, 1, M.TARGET_CHANNEL, gen, f"pay \u202e{tech}"]))
+    ev = s.codes(M.S_EVENT)[-1]
+    assert ev[7] == f"pay {tech}"
+    st.message(u, M.encode([M.C_SEND, 2, M.TARGET_CHANNEL, gen, "\u202e\u2066"]))
+    assert s.codes(M.S_ERROR)[-1][1] == 400              # nothing left: empty message
+
+
+def test_discovery_collector_caps_and_cleans():
+    from lbc.server.discovery import MAX_BEACON, _Collector
+    col = _Collector(limit=64)
+    pubs = [identity.public_key(identity.generate_private_key()) for _ in range(70)]
+    for i, pub in enumerate(pubs):
+        col.datagram_received(wire.encode_beacon(1, 47800, pub, f"r{i}", True), ("10.0.0.5", 47801))
+        col.datagram_received(wire.encode_beacon(1, 47800, pub, f"r{i}", True), ("10.0.0.5", 47801))
+    assert len(col.found) == 64
+    col2 = _Collector()
+    big = wire.encode_beacon(1, 47800, pubs[0], "n", True) + b"\x00" * MAX_BEACON
+    col2.datagram_received(big, ("10.0.0.6", 47801))
+    assert not col2.found
+    col2.datagram_received(wire.encode_beacon(1, 47800, pubs[0], "lan\u202erelay\x07", False),
+                           ("10.0.0.6", 47801))
+    assert [e["name"] for e in col2.found.values()] == ["lanrelay"]
+
+
+# ---------------------------------------------------------------------------------------
 def _parse(argv):
     import argparse
     from lbc.server import cli
@@ -606,3 +839,12 @@ def test_cli_keygen_invite_config(tmp_path, monkeypatch, capsys):
     cfg, generated = cli.build_config(_parse(["server"]))
     assert generated and len(cfg.psk) == 32 and cfg.psk != identity.OPEN_PSK
     assert "WILL CHANGE" in capsys.readouterr().err
+
+
+def test_worst_case_user_list_fits_client_decoder():
+    """max_users users with maximal names must still produce a decodable S_USERS."""
+    n = RelayConfig(static_priv=bytes(32), psk=PSK).max_users
+    name = "\U0001F600" * 32                        # 32 four-byte characters
+    rows = [[uid, name, "ab12cd34", True] for uid in range(1, n + 1)]
+    data = M.encode([M.S_USERS, rows])
+    assert M.decode(data)[1] == rows

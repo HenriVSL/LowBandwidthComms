@@ -308,6 +308,47 @@ async def test_settings_profile_rate_name_and_persistence(tmp_path):
     assert (tmp_path / "client.json").stat().st_mode & 0o777 == 0o600
 
 
+def test_config_saved_0600_despite_stale_tmp(tmp_path):
+    import os
+    path = tmp_path / "client.json"
+    stale = tmp_path / "client.json.tmp"
+    stale.write_text("old")
+    os.chmod(stale, 0o644)
+    path.write_text("{}")
+    os.chmod(path, 0o644)
+    cfg = ClientConfig(path)
+    cfg.invite = "lbc1:secret"
+    old = os.umask(0o000)                       # even with a permissive umask
+    try:
+        cfg.save()
+    finally:
+        os.umask(old)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(path.read_text())["invite"] == "lbc1:secret"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["client.json", "client.json.tmp"]
+    assert stale.read_text() == "old"           # the stale temp file was not reused
+
+
+async def test_pending_flush_is_paced():
+    n, events = make_node()
+    n.send_rate, n.send_burst = 50.0, 3.0
+    n._send_tokens = 3.0
+    s = attach(n)
+    s.close("timeout")
+    n._on_session_lost()
+    s = attach(n)
+    for i in range(8):
+        n.send_text("c:1", f"m{i}")
+    sync(n)
+    sent = lambda: [m[4] for m in s.sent if m[0] == M.C_SEND]   # noqa: E731
+    assert sent() == ["m0", "m1", "m2"]          # burst, the rest waits for tokens
+    assert await wait_until(lambda: len(sent()) == 8, timeout=2.0)
+    assert sent() == [f"m{i}" for i in range(8)]  # order kept
+    n.send_text("c:1", "live")
+    assert await wait_until(lambda: sent()[-1:] == ["live"], timeout=2.0)
+    assert len(sent()) == 9
+
+
 def test_validate_settings_and_group_fp():
     ok, errs = validate_settings({"profile": "x", "rate_bps": True, "mtu": 50, "vox": 1,
                                   "voice_mode": 1600, "foo": 1})

@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -47,6 +48,10 @@ LINK_INTERVAL = 2.0
 CHUNK_S = 0.02
 CHANNEL_RE = re.compile(r"[a-z0-9_-]{1,32}")
 CONV_RE = re.compile(r"([cu]):(\d+)")
+# Outgoing C_SEND pacing, comfortably below the relay's default per-user limit (10/s, burst
+# 40, SPEC §5.5), so a long offline queue flushed after a reconnect is never refused (429).
+SEND_RATE = 4.0
+SEND_BURST = 16.0
 ERR_NO_RESPONSE = "no response from server (unreachable or invite invalid)"
 ERR_NO_VOICE = "voice unavailable (libcodec2 is not installed on the daemon host)"
 PROFILE_KEYS = ("mtu", "rate_bps", "voice_mode", "voice_bundle_ms")
@@ -133,15 +138,27 @@ class ClientConfig:
     def save(self) -> None:
         if self.path is None:
             return
+        tmp = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # invite holds the PSK
+            # The invite holds the PSK: write a fresh, uniquely named 0600 file (O_EXCL, so a
+            # stale or pre-planted temp file with looser permissions is never reused), then
+            # atomically replace the config with it.
+            fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp",
+                                       dir=self.path.parent)
             with os.fdopen(fd, "w") as f:
+                os.fchmod(f.fileno(), 0o600)
                 json.dump(self.to_dict(), f, indent=2)
             os.replace(tmp, self.path)
+            tmp = None
         except OSError as e:
             log.warning("cannot save config %s: %s", self.path, e)
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     # -- effective values
 
@@ -264,6 +281,11 @@ class ClientNode:
         self.convs: dict[str, list[dict]] = {}
         self.pending: dict[int, dict] = {}  # cmid -> msg (with private "_gen")
         self._cmid = 0
+        self.send_rate = SEND_RATE
+        self.send_burst = SEND_BURST
+        self._send_tokens = SEND_BURST
+        self._send_t = time.monotonic()
+        self._flush_timer: asyncio.TimerHandle | None = None
         self.call: dict | None = None       # {call_id, peer, state, mode, tx_stream, rx_stream}
         self.floors: dict[int, int] = {}    # cid -> holder uid (only held floors)
         self._floor_streams: dict[int, int] = {}
@@ -292,6 +314,9 @@ class ClientNode:
 
     async def stop(self) -> None:
         self._stopped = True
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+            self._flush_timer = None
         self._stop_tx(flush=False)
         if self._conn_task:
             self._conn_task.cancel()
@@ -671,9 +696,7 @@ class ClientNode:
         for eid, uid, cid, joined in pre:
             if eid > int(last_eid):
                 self._apply_membership(uid, cid, joined)
-        for p in list(self.pending.values()):
-            if p["_gen"] != self._session_gen:
-                self._send_pending(p)
+        self._flush_pending()
 
     def _h_call(self, msg) -> None:
         _, call_id, state, peer, mode, tx_stream, rx_stream, reason = (list(msg) + [None] * 8)[:8]
@@ -868,8 +891,35 @@ class ClientNode:
         self.pending[self._cmid] = p
         self.emit({"ev": "message", "msg": self._msg_view(p)})
         if self.connected and self.synced:
-            self._send_pending(p)
+            self._flush_pending()
         return p
+
+    def _flush_pending(self) -> None:
+        """Send pending messages not yet sent in this session, oldest first, paced by a
+        token bucket (``send_rate`` / ``send_burst``); the rest is retried by a timer."""
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+            self._flush_timer = None
+        if not (self.connected and self.synced):
+            return
+        for p in list(self.pending.values()):
+            if p["_gen"] == self._session_gen:
+                continue
+            now = time.monotonic()
+            if self.send_rate > 0:
+                self._send_tokens = min(self.send_burst,
+                                        self._send_tokens + (now - self._send_t) * self.send_rate)
+                self._send_t = now
+                if self._send_tokens < 1.0:
+                    wait = (1.0 - self._send_tokens) / self.send_rate
+                    try:
+                        loop = self._loop or asyncio.get_running_loop()
+                    except RuntimeError:
+                        return
+                    self._flush_timer = loop.call_later(wait, self._flush_pending)
+                    return
+                self._send_tokens -= 1.0
+            self._send_pending(p)
 
     def _send_pending(self, p: dict) -> None:
         kind, tid = p["conv"].split(":")

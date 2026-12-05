@@ -28,7 +28,11 @@ def register(sub) -> None:
     p.add_argument("--mtu", type=int, metavar="N", help="MTU override (UDP payload bytes)")
     p.add_argument("--ui-port", type=int, default=8765, help="local UI port (default 8765)")
     p.add_argument("--ui-host", default="127.0.0.1",
-                   help="local UI bind address (default 127.0.0.1; anything else is unsafe)")
+                   help="local UI bind address (default 127.0.0.1; a non-loopback address "
+                        "also needs --ui-insecure-bind)")
+    p.add_argument("--ui-insecure-bind", action="store_true",
+                   help="allow --ui-host to be a non-loopback address (UNSAFE: anyone who can "
+                        "reach the port can control the daemon and see the invite)")
     p.add_argument("--identity", default=str(CONFIG_DIR / "identity.key"),
                    help="identity key file (created if missing)")
     p.add_argument("--config", default=str(CONFIG_DIR / "client.json"), help="settings file")
@@ -63,8 +67,15 @@ def _serve_secrets(open_: bool) -> tuple[bytes, bytes]:
 
 async def main(args) -> int:
     from lbc.client.node import ClientConfig, ClientNode, validate_settings
-    from lbc.client.ui_server import start_ui
+    from lbc.client.ui_server import is_loopback, start_ui
 
+    insecure = getattr(args, "ui_insecure_bind", False)
+    if not is_loopback(args.ui_host) and not insecure:
+        print(f"lbc client: error: refusing to serve the UI on non-loopback address "
+              f"{args.ui_host!r}: anyone who can reach it can drive this daemon (the Origin "
+              f"check only stops browsers). Use --ui-insecure-bind to do it anyway.",
+              file=sys.stderr)
+        return 2
     if args.open and not args.serve:
         log.warning("--open only has an effect together with --serve")
     priv = identity.load_or_create_key(args.identity)
@@ -120,7 +131,7 @@ async def main(args) -> int:
                 log.warning("ignoring saved invite: %s", e)
 
         try:
-            runner = await start_ui(node, args.ui_host, args.ui_port)
+            runner = await start_ui(node, args.ui_host, args.ui_port, insecure_bind=insecure)
         except OSError as e:
             print(f"lbc client: error: cannot listen on {args.ui_host}:{args.ui_port}: {e}",
                   file=sys.stderr)

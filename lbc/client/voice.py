@@ -287,6 +287,8 @@ _RESYNC_DISTANCE = 1000             # vseq jump (packets) treated as a sender re
 _LATE_QUIET_S = 5.0                 # no late events for this long -> start shrinking target
 _SHRINK_MS_PER_S = 4.0
 _DROP_INTERVAL_S = 0.2
+_MODE_SWITCH_PACKETS = 3            # consecutive packets in a new mode before a busy stream switches
+_MODE_SWITCH_IDLE_S = 0.5           # ... unless the stream has been silent this long
 
 
 class _Packet:
@@ -315,7 +317,9 @@ class _Stream:
         self.highest: int | None = None     # unwrapped vseq of newest packet seen
         self.skipped: deque[int] = deque(maxlen=64)
         self.stats = {"received": 0, "duplicate": 0, "late": 0, "lost": 0, "recovered": 0,
-                      "concealed": 0, "dropped": 0}
+                      "concealed": 0, "dropped": 0, "mode_ignored": 0}
+        self.next_mode: int | None = None   # candidate mode of a pending mode switch ...
+        self.next_mode_count = 0            # ... and how many consecutive packets carried it
         self.clear()
 
     def clear(self) -> None:
@@ -357,9 +361,22 @@ class VoiceRx:
             return
         st = self._streams.get(sid)
         if st is not None and st.mode != mode:
+            # A mode change on a busy stream is honoured only once it persists, so a hostile
+            # talker flipping modes every packet cannot force decoder churn.
+            idle = (not st.playing and not st.buffer) or now - st.last_rx >= _MODE_SWITCH_IDLE_S
+            if not idle:
+                if st.next_mode == mode:
+                    st.next_mode_count += 1
+                else:
+                    st.next_mode, st.next_mode_count = mode, 1
+                if st.next_mode_count < _MODE_SWITCH_PACKETS:
+                    st.stats["mode_ignored"] += 1
+                    return
             st.close()
             del self._streams[sid]
             st = None
+        elif st is not None:
+            st.next_mode, st.next_mode_count = None, 0
         if st is None:
             try:
                 dec = self._factory(mode)

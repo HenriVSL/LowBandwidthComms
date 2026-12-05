@@ -1,11 +1,13 @@
 """Transport tests over the simulated network (and one over real UDP)."""
 import asyncio
+import logging
 import random
+import struct
 import time
 
 import pytest
 
-from lbc import identity, wire
+from lbc import crypto, identity, transport, wire
 from lbc.netsim import SimNetwork
 from lbc.transport import PROFILES, Endpoint, HandshakeRejected, LinkProfile
 
@@ -438,8 +440,10 @@ async def test_wrong_psk_rejected():
     with pytest.raises(TimeoutError):
         await cep.connect(SRV, identity.public_key(srv_priv), b"\x22" * 32, b"hello", timeout=1.0)
     await asyncio.sleep(0.1)
-    assert server.handshakes                        # msg1 is not psk-protected (psk2) ...
-    assert server.sessions == []                    # ... but no session is ever confirmed
+    # msg1 itself is not psk-protected (psk2), but mac1 is: nothing reaches the app, no
+    # session (pending or confirmed) and no anti-replay state is created
+    assert server.handshakes == [] and server.sessions == []
+    assert sep._sessions == {} and not sep._last_ts and not sep._hs_buckets
     await teardown(cep, sep)
 
 
@@ -486,7 +490,7 @@ async def test_handshake_rate_limit_per_source():
     net = SimNetwork(latency=0.005, seed=82)
     server, sep, cep, _, _, srv_priv = await setup(net, connect=False)
     sep.hs_burst, sep.hs_rate = 1.0, 0.0
-    s1, _ = await cep.connect(SRV, identity.public_key(srv_priv), PSK, b"a", timeout=2)
+    s1, _ = await cep.connect(SRV, identity.public_key(srv_priv), PSK, b"b", timeout=2)
     other = await Endpoint.create(identity.generate_private_key(), profile=FAST,
                                   netsim_port=net.port(("10.0.0.2", 40001)))   # same IP
     other.hs_retry_base = 0.2
@@ -567,8 +571,8 @@ async def test_real_udp_loopback():
     server = Server(sep)
     host, port = sep.local_addr
     cs, resp = await cep.connect(("localhost" if host == "127.0.0.1" else host, port),
-                                 identity.public_key(srv_priv), PSK, b"udp", timeout=5)
-    assert resp == b"welcome:udp"
+                                 identity.public_key(srv_priv), PSK, b"hi udp", timeout=5)
+    assert resp == b"welcome:hi udp"
     got = []
     cs.on_message = got.append
     big = bytes(range(256)) * 40
@@ -579,4 +583,327 @@ async def test_real_udp_loopback():
     assert server.sessions[0].peer_addr == cep.local_addr
     server.sessions[0].send(b"reply")
     assert await wait_until(lambda: got == [b"reply"])
+    await teardown(cep, sep)
+
+
+# ---------------------------------------------------------------------------------------
+# hardening: pre-auth handshake checks, pending-session caps, queue / buffer bounds
+# ---------------------------------------------------------------------------------------
+def raw_hs_init(srv_pub, hello=b"hello", *, psk=PSK, ts=None, cli_priv=None, sid=77,
+                mac_key=None):
+    cli_priv = cli_priv or identity.generate_private_key()
+    hs = crypto.HandshakeIKpsk2(True, cli_priv, psk, rs=srv_pub)
+    ts = int(time.time() * 1000) if ts is None else ts
+    msg1 = hs.write_message1(struct.pack(">Q", ts) + hello)
+    return wire.encode_hs_init(sid, msg1, mac_key or crypto.mac1_key(psk, srv_pub))
+
+
+class _CountDH:
+    def __init__(self, monkeypatch):
+        self.n = 0
+        real = crypto.dh
+
+        def counting(priv, pub):
+            self.n += 1
+            return real(priv, pub)
+        monkeypatch.setattr(crypto, "dh", counting)
+
+
+async def test_mac1_good_bad_missing(monkeypatch):
+    net = SimNetwork(seed=101)
+    server, sep, cep, _, _, srv_priv = await setup(net, connect=False)
+    pub = identity.public_key(srv_priv)
+    good = raw_hs_init(pub)
+    bad_mac = good[:-1] + bytes([good[-1] ^ 1])
+    missing = good[:-wire.MAC1_LEN]
+    wrong_psk = raw_hs_init(pub, psk=b"\x22" * 32)
+    wrong_key = raw_hs_init(pub, mac_key=crypto.mac1_key(PSK, bytes(32)))
+    dh = _CountDH(monkeypatch)
+    for pkt in (bad_mac, missing, wrong_psk, wrong_key):
+        sep._on_packet(pkt, ("10.9.9.9", 1))
+    # dropped before any DH, allocation, rate-limit state or app callback
+    assert dh.n == 0 and server.handshakes == [] and sep._sessions == {}
+    assert not sep._hs_buckets and not sep._pending
+    sep._on_packet(good, ("10.9.9.9", 1))
+    assert len(server.handshakes) == 1 and len(sep._pending) == 1 and dh.n > 0
+    await teardown(cep, sep)
+
+
+async def test_oversize_or_compressed_hello_never_reaches_app():
+    net = SimNetwork(seed=102)
+    server, sep, cep, _, _, srv_priv = await setup(net, connect=False)
+    pub = identity.public_key(srv_priv)
+    sep.hs_burst = sep.hs_rate = 1e9
+    sep._on_packet(raw_hs_init(pub, b"\x00" + b"x" * transport.MAX_HELLO), ("10.9.9.1", 1))
+    sep._on_packet(raw_hs_init(pub, b"\x01" + b"compressed"), ("10.9.9.2", 1))
+    assert server.handshakes == [] and sep._sessions == {}
+    sep._on_packet(raw_hs_init(pub, b"\x00" + b"x" * (transport.MAX_HELLO - 1)), ("10.9.9.3", 1))
+    assert len(server.handshakes) == 1                 # exactly MAX_HELLO is fine
+    # the initiator refuses to send such hellos in the first place
+    for hello in (b"\x01abc", b"\x00" * (transport.MAX_HELLO + 1)):
+        with pytest.raises(ValueError):
+            await cep.connect(SRV, pub, PSK, hello, timeout=0.5)
+    await teardown(cep, sep)
+
+
+async def test_oversized_handshake_response_dropped():
+    net = SimNetwork(latency=0.005, seed=103)
+    server, sep, cep, _, _, srv_priv = await setup(net, connect=False)
+    sep.on_handshake = lambda pub, hello, addr: b"r" * (transport.MAX_RESPONSE + 1)
+    with pytest.raises(TimeoutError):
+        await cep.connect(SRV, identity.public_key(srv_priv), PSK, b"hello", timeout=0.5)
+    assert sep._sessions == {}
+    await teardown(cep, sep)
+
+
+async def test_pending_caps_and_eviction():
+    net = SimNetwork(seed=104)
+    server, sep, cep, _, _, srv_priv = await setup(net, connect=False)
+    pub = identity.public_key(srv_priv)
+    sep.hs_burst = sep.hs_rate = 1e9
+    sep.max_pending_per_ip, sep.max_pending = 3, 5
+    sids = []
+    for i in range(6):                                 # one source IP, distinct client keys
+        sep._on_packet(raw_hs_init(pub), ("10.8.0.1", 1000 + i))
+        sids.append(list(sep._pending)[-1])
+    assert len(sep._pending) == 3 and list(sep._pending) == sids[-3:]   # oldest evicted
+    assert all(sid not in sep._sessions for sid in sids[:3])
+    for i in range(4):                                 # other IPs: global cap applies
+        sep._on_packet(raw_hs_init(pub), ("10.8.1.%d" % i, 1))
+    assert len(sep._pending) == 5 and len(sep._sessions) == 5
+    assert sids[-3] not in sep._pending                # globally oldest went first
+    # IPv6 sources in one /64 share a per-IP budget; another /64 does not
+    sep.max_pending = 100
+    for i in range(5):
+        sep._on_packet(raw_hs_init(pub), ("2001:db8:1:2::%x" % (i + 1), 1))
+    sep._on_packet(raw_hs_init(pub), ("2001:db8:1:3::1", 1))
+    v6 = [s for s in sep._pending.values() if ":" in s.peer_addr[0]]
+    assert sum(1 for s in v6 if s.peer_addr[0].startswith("2001:db8:1:2:")) == 3
+    assert any(s.peer_addr[0] == "2001:db8:1:3::1" for s in v6)
+    assert sum(map(len, sep._pending_by_ip.values())) == len(sep._pending)
+    await teardown(cep, sep)
+
+
+async def test_pending_session_times_out_quickly():
+    net = SimNetwork(seed=105)
+    server, sep, cep, _, _, srv_priv = await setup(net, connect=False)
+    assert sep._pending_ttl() == 10.0
+    sep.profile = PROFILES["satcom"]
+    assert sep._pending_ttl() == 24.0                   # 8 x rto_initial for slow links
+    sep.profile = FAST
+    sep.pending_timeout = 0.2
+    sep._on_packet(raw_hs_init(identity.public_key(srv_priv)), ("10.7.0.1", 1))
+    assert len(sep._pending) == 1
+    assert await wait_until(lambda: not sep._sessions, timeout=1.0)
+    assert not sep._pending and not sep._pending_by_ip and not sep._pending_by_key
+    assert not sep._last_ts                            # never confirmed: no replay state
+    await teardown(cep, sep)
+
+
+async def test_timestamp_committed_only_on_confirmation():
+    """An unconfirmed HS_INIT with a far-future timestamp must not lock the key out."""
+    net = SimNetwork(latency=0.005, seed=106)
+    cli_priv = identity.generate_private_key()
+    server, sep, cep, _, _, srv_priv = await setup(net, connect=False, cli_priv=cli_priv)
+    pub = identity.public_key(srv_priv)
+    future = int(time.time() * 1000) + 3_600_000
+    pkt = raw_hs_init(pub, cli_priv=cli_priv, ts=future)
+    sep._on_packet(pkt, ("10.6.0.1", 5))
+    sep._on_packet(pkt, ("10.6.0.2", 5))               # duplicate/replay of a pending one
+    assert len(sep._pending) == 1 and len(server.handshakes) == 1 and not sep._last_ts
+    cs, _ = await cep.connect(SRV, pub, PSK, b"hello", timeout=5)
+    cs.send(b"x")
+    assert await wait_until(lambda: server.sessions)
+    ts = sep._last_ts[cep.static_pub]
+    assert ts < future and abs(ts - time.time() * 1000) < 60_000
+    await teardown(cep, sep)
+
+
+async def test_stale_timestamp_logged_with_fingerprint(caplog):
+    net = SimNetwork(latency=0.005, seed=107)
+    server, sep, cep, cs, _, srv_priv = await setup(net)
+    cs.send(b"x")
+    assert await wait_until(lambda: server.sessions)
+    old = sep._last_ts[cep.static_pub] - 5000
+    with caplog.at_level(logging.WARNING, logger="lbc.transport"):
+        sep._on_packet(raw_hs_init(identity.public_key(srv_priv), cli_priv=cep.static_priv, ts=old),
+                       ("10.5.0.1", 1))
+    assert identity.fingerprint(cep.static_pub) in caplog.text and "5.000 s behind" in caplog.text
+    assert len(server.handshakes) == 1
+    await teardown(cep, sep)
+
+
+def test_handshake_timestamps_monotonic_per_process():
+    vals = [transport._next_hs_ts() for _ in range(1000)]
+    assert all(b > a for a, b in zip(vals, vals[1:]))
+
+
+async def test_last_ts_and_rate_buckets_bounded():
+    net = SimNetwork(latency=0.002, seed=108)
+    server, sep, cep, _, _, srv_priv = await setup(net, connect=False)
+    sep.max_ts_entries = 2
+    for i in range(4):
+        ep = await Endpoint.create(identity.generate_private_key(), profile=FAST,
+                                   netsim_port=net.port(("10.4.0.%d" % (i + 1), 1)))
+        s, _ = await ep.connect(SRV, identity.public_key(srv_priv), PSK, b"hello", timeout=5)
+        s.send(b"x")
+        assert await wait_until(lambda: len(server.sessions) == i + 1)
+        last_key = ep.static_pub
+        await ep.close()
+    assert len(sep._last_ts) == 2 and last_key in sep._last_ts
+    # rate-limit buckets: refilled ones are swept, and the table never exceeds its cap
+    sep.max_hs_buckets = 10
+    for i in range(100):
+        sep._hs_allowed("10.3.%d.%d" % (i // 250, i % 250))
+    assert len(sep._hs_buckets) <= 10
+    sep.hs_rate, sep.hs_burst = 1000.0, 1.0            # refill time 1 ms
+    await asyncio.sleep(0.01)
+    sep._hs_allowed("10.3.9.9")
+    assert list(sep._hs_buckets) == ["10.3.9.9"]
+    await teardown(cep, sep)
+
+
+async def test_send_queue_overflow_closes_session():
+    net = SimNetwork(latency=0.005, seed=109)
+    server, sep, cep, cs, _, _ = await setup(net)
+    peer_closed = []
+    cs.on_close = peer_closed.append
+    cs.send(b"x")
+    assert await wait_until(lambda: server.sessions)
+    ss = server.sessions[0]
+    sep.max_queue_bytes = 64 * 1024
+    ss.set_rate(800)                                   # the client is paced to a crawl
+    for _ in range(200):
+        ss.send(b"s" * 1000)
+        if ss.closed or ss._overflow:
+            break
+    assert ss._overflow and not ss._normal and ss.stats()["queue"] == 0
+    ss.send(b"more")                                   # ignored, no exception
+    assert await wait_until(lambda: server.closed.get(ss) == "overflow")
+    assert await wait_until(lambda: peer_closed == ["overflow"])     # told why (CLOSE 4)
+    await teardown(cep, sep)
+
+
+async def test_overflow_counts_tiny_messages():
+    net = SimNetwork(latency=0.005, seed=110)
+    server, sep, cep, cs, _, _ = await setup(net)
+    cs.send(b"x")
+    assert await wait_until(lambda: server.sessions)
+    ss = server.sessions[0]
+    sep.max_queue_bytes = 64 * 1024
+    ss.set_rate(80)
+    n = 0
+    while not ss._overflow and n < 10_000:
+        ss.send(b"")                                   # empty messages are not free
+        n += 1
+    assert ss._overflow and n <= 64 * 1024 // transport.QUEUE_ENTRY_COST + 1
+    await teardown(cep, sep)
+
+
+async def test_pongs_coalesced():
+    net = SimNetwork(latency=0.005, seed=111)
+    server, sep, cep, cs, _, _ = await setup(net)
+    cs.send(b"x")
+    assert await wait_until(lambda: server.sessions)
+    ss = server.sessions[0]
+    sent_frames = []
+    real = ss._send_plain
+
+    def spy(pt, now):
+        sent_frames.extend(wire.decode_frames(pt))
+        real(pt, now)
+    ss._send_plain = spy
+    loop = asyncio.get_running_loop()
+    cs._send_plain(b"".join(wire.ping_frame(i) for i in range(1, 60)), loop.time())
+    cs._send_plain(b"".join(wire.ping_frame(i) for i in range(100, 160)), loop.time())
+    assert await wait_until(lambda: any(f == wire.F_PONG for f, _ in sent_frames))
+    await asyncio.sleep(0.05)
+    pongs = [wire.parse_varint_body(b) for f, b in sent_frames if f == wire.F_PONG]
+    assert 1 <= len(pongs) <= 2 and pongs[-1] == 159
+    assert len(ss._ctrl) == 0
+    for _ in range(100):                               # own PINGs are capped too
+        ss._queue_ping(loop.time())
+    assert len(ss._ctrl) <= transport.CTRL_QUEUE_MAX
+    await teardown(cep, sep)
+
+
+async def test_oversized_datagram_dropped():
+    net = SimNetwork(latency=0.005, mtu=70000, seed=112)
+    server, sep, cep, cs, _, _ = await setup(net)
+    cs.send(b"x")
+    assert await wait_until(lambda: server.sessions)
+    ss = server.sessions[0]
+    loop = asyncio.get_running_loop()
+    rx = ss.rx_packets
+    cs._send_plain(wire.voice_frame(b"v" * 3000), loop.time())       # > MAX_DATAGRAM
+    await asyncio.sleep(0.05)
+    assert ss.rx_packets == rx
+    cs._send_plain(wire.voice_frame(b"v" * 1400), loop.time())       # fits
+    assert await wait_until(lambda: ss.rx_packets == rx + 1)
+    # a profile with a larger MTU is clamped so its own datagrams are never dropped
+    big = await Endpoint.create(identity.generate_private_key(), profile=FAST.replace(mtu=9000),
+                                netsim_port=net.port(("10.0.0.9", 9)))
+    s2, _ = await big.connect(SRV, sep.static_pub, PSK, b"hello", timeout=5)
+    assert s2.profile.mtu == wire.MAX_DATAGRAM
+    await teardown(big, cep, sep)
+
+
+async def test_reorder_buffer_bounded(monkeypatch):
+    net = SimNetwork(latency=0.005, seed=113)
+    server, sep, cep, cs, _, _ = await setup(net)
+    cs.send(b"x")
+    assert await wait_until(lambda: server.sessions and server.received[server.sessions[0]])
+    ss = server.sessions[0]
+    loop = asyncio.get_running_loop()
+    base = ss._rcv_cum
+    # leave seq `base` out: everything else is out of order; far seqs are refused outright
+    for i in range(1, 400, 4):
+        cs._send_plain(b"".join(wire.rel_frame(base + i + k, 0, b"r" * 200) for k in range(4)),
+                       loop.time())
+        await asyncio.sleep(0)
+    await asyncio.sleep(0.05)
+    assert ss._rcv_buf and max(ss._rcv_buf) < base + transport.RCV_LIMIT
+    assert len(ss._rcv_buf) < transport.RCV_LIMIT
+    assert ss._rcv_buf_bytes == sum(len(d) for _, d in ss._rcv_buf.values())
+    # filling the hole delivers everything buffered and empties the buffer
+    cs._send_plain(wire.rel_frame(base, 0, b"r"), loop.time())
+    assert await wait_until(lambda: ss._rcv_cum == base + transport.RCV_LIMIT)
+    assert not ss._rcv_buf and ss._rcv_buf_bytes == 0
+    # byte cap: out-of-order data beyond it is not buffered (nor SACKed)
+    monkeypatch.setattr(transport, "RCV_BUF_MAX", 500)
+    cum = ss._rcv_cum
+    cs._send_plain(b"".join(wire.rel_frame(cum + 1 + k, 0, b"q" * 200) for k in range(5)),
+                   loop.time())
+    await asyncio.sleep(0.05)
+    assert sorted(ss._rcv_buf) == [cum + 1, cum + 2] and ss._rcv_buf_bytes == 400
+    await teardown(cep, sep)
+
+
+def test_rcv_limit_matches_sender_window():
+    assert transport.RCV_LIMIT == transport.SACK_BITS
+    assert transport.RCV_BUF_MAX == transport.SACK_BITS * wire.MAX_DATAGRAM
+
+
+async def test_sender_never_exceeds_receiver_limit():
+    """Heavy loss + reordering + many fragments: every REL seq a correct sender emits lies
+    within the receiver's window, so nothing it sends is refused as too far ahead."""
+    net = SimNetwork(latency=0.02, jitter=0.03, loss=0.2, seed=114)
+    server, sep, cep, cs, _, _ = await setup(net, sprof=FAST.replace(mtu=300, window=64))
+    far = []
+    real = transport.Session._on_rel
+
+    def check(self, seq, flags, data, now):
+        if seq >= self._rcv_cum + transport.RCV_LIMIT:
+            far.append(seq)
+        return real(self, seq, flags, data, now)
+    transport.Session._on_rel = check
+    try:
+        msgs = [bytes([i]) * 700 for i in range(80)]
+        for m in msgs:
+            cs.send(m)
+        assert await wait_until(lambda: server.sessions and server.received[server.sessions[0]] == msgs,
+                                timeout=30)
+    finally:
+        transport.Session._on_rel = real
+    assert far == []
     await teardown(cep, sep)

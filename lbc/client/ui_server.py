@@ -163,8 +163,21 @@ def create_app(node, *, port: int | None = None, web_dir: Path = WEB_DIR) -> web
     return app
 
 
-async def start_ui(node, host: str = "127.0.0.1", port: int = 8765) -> web.AppRunner:
+class InsecureBindError(ValueError):
+    """``start_ui`` was asked to bind a non-loopback address without ``insecure_bind``."""
+
+
+async def start_ui(node, host: str = "127.0.0.1", port: int = 8765, *,
+                   insecure_bind: bool = False) -> web.AppRunner:
+    """Serve the UI. A non-loopback ``host`` is refused unless ``insecure_bind``: the Origin
+    check only stops browsers, any other program that can reach the port can drive the
+    daemon (and read the invite / PSK it shows in --serve mode)."""
     if not is_loopback(host):
+        if not insecure_bind:
+            raise InsecureBindError(
+                f"refusing to serve the UI on non-loopback address {host!r} "
+                "(anyone who can reach it can drive this daemon); pass --ui-insecure-bind "
+                "to do it anyway")
         log.warning("UI bound to non-loopback address %s: anyone who can reach it and fake the "
                     "Origin header can drive this daemon", host)
     app = create_app(node, port=port)
