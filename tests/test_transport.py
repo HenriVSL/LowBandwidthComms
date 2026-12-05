@@ -158,6 +158,61 @@ async def test_large_message_fragmentation():
     await teardown(cep, sep)
 
 
+async def test_responder_rtt_seeded_from_handshake():
+    """The server measures HS_RESP -> first DATA, so it never starts from rto_initial."""
+    net = SimNetwork(latency=0.1, seed=6)
+    prof = FAST.replace(rto_initial=3.0, rto_min=0.05)
+    server, sep, cep, cs, _, _ = await setup(net, sprof=prof)
+    assert await wait_until(lambda: len(server.sessions) == 1, timeout=3)
+    ss = server.sessions[0]
+    assert ss.srtt is not None and 0.15 < ss.srtt < 0.4
+    assert ss.rto < 1.5
+    await teardown(cep, sep)
+
+
+async def test_responder_rtt_via_ping_when_first_data_lost():
+    """First client DATA lost: the late confirmation must not become an RTT sample."""
+    net = SimNetwork(latency=0.1, seed=7)
+    prof = FAST.replace(rto_initial=1.0, rto_min=0.05)
+    dropped = []
+
+    def drop_first_data(data, src, dst):
+        if dst == SRV and data[0] == wire.PT_DATA and not dropped:
+            dropped.append(data)
+            return True
+        return False
+
+    net.drop_filter = drop_first_data
+    server, sep, cep, cs, _, _ = await setup(net, sprof=prof)
+    cs.send(b"x")
+    assert await wait_until(lambda: len(server.sessions) == 1 and server.sessions[0].srtt, timeout=5)
+    assert dropped and server.sessions[0].srtt < 0.5
+    await teardown(cep, sep)
+
+
+async def test_ack_after_retransmit_resets_backoff():
+    net = SimNetwork(latency=0.05, seed=8)
+    prof = FAST.replace(rto_initial=0.5, rto_min=0.2)
+    server, sep, cep, cs, _, _ = await setup(net, sprof=prof)
+    assert await wait_until(lambda: len(server.sessions) == 1 and cs.srtt is not None)
+    base = cs.rto
+    drops = []
+
+    def drop_twice(data, src, dst):
+        if dst == SRV and data[0] == wire.PT_DATA and len(drops) < 2 and len(data) > 40:
+            drops.append(1)
+            return True
+        return False
+
+    net.drop_filter = drop_twice
+    cs.send(b"y" * 30)
+    assert await wait_until(lambda: server.received[server.sessions[0]] == [b"y" * 30], timeout=5)
+    assert len(drops) == 2
+    assert await wait_until(lambda: not cs._unacked, timeout=2)
+    assert cs.rto <= base * 1.5          # backoff (x4) undone once the ACK arrived
+    await teardown(cep, sep)
+
+
 async def test_oversized_message_closes_session(monkeypatch):
     from lbc import transport
     monkeypatch.setattr(transport, "MAX_MESSAGE", 5000)

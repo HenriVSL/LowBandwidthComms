@@ -372,7 +372,8 @@ VOX (don't send silence) roughly halves average voice bandwidth in conversation.
 - Config: bind host/port, static key file (generated if missing, and printed — mount it
   in Docker so invites stay valid across restarts), PSK file or `--open`, name,
   allowlist file, default channels, history_limit, sync_limit, profile (server pacing
-  default), discovery beacon on/off, `--public-host` used in printed invite.
+  default), discovery beacon on/off, `--public-host` / `--public-port` used in printed invite
+  (set the port when NAT or Docker maps a different external port).
 - Key and PSK resolution: `--key FILE` / `--psk FILE` (created with a random value if the
   file does not exist), else env `LBC_SERVER_KEY` / `LBC_PSK`, else a temporary in-memory
   value with a loud warning (the invite is then always printed). The PSK file has the same

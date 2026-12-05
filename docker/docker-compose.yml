@@ -35,7 +35,7 @@ services:
     image: lbc-server:dev
     restart: unless-stopped
     ports:
-      - "47800:47800/udp"
+      - "${LBC_PUBLIC_PORT:-47800}:47800/udp"
     environment:
       LBC_SERVER_KEY: ${LBC_SERVER_KEY:-}
       LBC_PSK: ${LBC_PSK:-}
@@ -46,6 +46,8 @@ services:
       - ${LBC_PROFILE:-broadband}
       - --public-host
       - ${LBC_PUBLIC_HOST:-}
+      - --public-port
+      - ${LBC_PUBLIC_PORT:-47800}
       - --print-invite
       # Option B (files):
       # - --key

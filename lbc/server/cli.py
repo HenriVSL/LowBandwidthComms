@@ -147,7 +147,7 @@ def build_config(args):
     return RelayConfig(static_priv=key, psk=psk, host=args.host, port=args.port, name=args.name,
                        allow_keys=allow, default_channels=channels, history_limit=args.history,
                        sync_limit=sync_limit, profile=profile, discovery=args.discovery,
-                       public_host=args.public_host), generated
+                       public_host=args.public_host, public_port=args.public_port), generated
 
 
 async def run_server(cfg, print_invite: bool) -> None:
@@ -224,6 +224,8 @@ def register(sub) -> None:
                    help="link profile / pacing default (default broadband)")
     p.add_argument("--discovery", action="store_true", help="send LAN discovery beacons")
     p.add_argument("--public-host", metavar="HOST", help="host name/IP put into invites")
+    p.add_argument("--public-port", metavar="PORT", type=int,
+                   help="UDP port put into invites, if NAT/docker maps a different one")
     p.add_argument("--print-invite", action="store_true", help="print the invite at startup")
     p.set_defaults(func=cmd_server)
 

@@ -308,6 +308,7 @@ class Endpoint:
                     peer_pubkey=peer, peer_addr=addr, profile=self.profile, initiator=False, hello=hello)
         self._sessions[sid] = s
         self._sendto(wire.encode_hs_resp(sid, sender_sid, msg2), addr)
+        s._hs_resp_sent = self._loop.time()
         s._kick()
 
     def _on_hs_resp(self, data: bytes, addr: tuple) -> None:
@@ -455,6 +456,7 @@ class Session:
         self._rcv_cum = 0
         self._rcv_buf: dict[int, tuple[int, bytes]] = {}
         self._partial: list[bytes] = []
+        self._hs_resp_sent: float | None = None         # responder: when HS_RESP went out
         self._partial_len = 0
         self._ack_pending = False
         self._ack_immediate = False
@@ -806,8 +808,11 @@ class Session:
         else:
             self.rttvar = 0.75 * self.rttvar + 0.25 * abs(self.srtt - r)
             self.srtt = 0.875 * self.srtt + 0.125 * r
-        self.rto = min(self.profile.rto_max,
-                       max(self.profile.rto_min, self.srtt + max(0.01, 4 * self.rttvar)))
+        self.rto = self._base_rto()
+
+    def _base_rto(self) -> float:
+        return min(self.profile.rto_max,
+                   max(self.profile.rto_min, self.srtt + max(0.01, 4 * self.rttvar)))
 
     def _check_rto(self, now: float) -> None:
         expired = [p for p in self._unacked.values() if not p.queued and now - p.sent >= self.rto]
@@ -848,6 +853,15 @@ class Session:
         latest = max(newly, key=lambda p: p.sent)
         if latest.tx_count == 1:                      # Karn: no samples from retransmits
             self._rtt_sample(now - latest.sent - delay_ms / 1000.0)
+        else:
+            # An ACK proves the path works again: drop the timeout backoff (as QUIC resets
+            # its PTO count). Otherwise sparse chat traffic on a lossy satcom link keeps a
+            # doubled RTO for a long time, since Karn's rule yields no fresh samples.
+            if self.srtt is not None:
+                self.rto = self._base_rto()
+            else:
+                self.rto = self.profile.rto_initial
+                self._queue_ping(now)                # still no RTT estimate: measure one
         if sacked:
             for p in self._unacked.values():
                 p.dup += sum(1 for s in sacked if s > p.seq)
@@ -886,6 +900,14 @@ class Session:
                 self.peer_addr = addr
         if self._pending:
             self._pending = False
+            # HS_RESP -> the client's first DATA (sent right away) is one round trip: seed
+            # the RTT so the responder does not start from rto_initial with no samples.
+            # If that DATA was lost the gap includes a retransmit timeout and would inflate
+            # the RTO badly, so measure with a PING instead.
+            if counter == 0 and self._hs_resp_sent is not None:
+                self._rtt_sample(now - self._hs_resp_sent)
+            else:
+                self._queue_ping(now)
             self._ep._confirm(self)
             if self.closed:
                 return

@@ -494,7 +494,6 @@ async def test_ptt_floor(env):
 async def test_satcom_chat(env):
     net, mk, client = env
     net.set_defaults(latency=0.3, loss=0.05)
-    net.rng = random.Random(4)    # 5 % loss: avoid a pathological streak with the default seed
     sat = PROFILES["satcom"]
     relay = await mk(profile=sat)
     a = client("alice", profile=sat, down_bps=16000)

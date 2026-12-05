@@ -58,6 +58,7 @@ class RelayConfig:
     profile: LinkProfile = field(default_factory=lambda: PROFILES["broadband"])
     discovery: bool = False            # send LAN beacons
     public_host: str | None = None     # host put into invites
+    public_port: int | None = None     # port put into invites (when NAT/docker maps another)
     netsim_port: object | None = None  # tests: run on lbc.netsim instead of UDP
     ring_timeout: float = 60.0         # unanswered call ends after this (s)
     ptt_max_talk: float = 30.0         # floor is taken back after this (s)
@@ -771,5 +772,6 @@ class Relay:
         if not host:
             bound = self.local_addr[0]
             host = bound if bound not in ("0.0.0.0", "::", "") else guess_lan_ip()
-        return identity.encode_invite(identity.Invite(host, int(self.local_addr[1]), self.pubkey,
+        port = self.config.public_port or int(self.local_addr[1])
+        return identity.encode_invite(identity.Invite(host, port, self.pubkey,
                                                       self.config.psk, self.config.name))
