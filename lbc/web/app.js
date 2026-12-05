@@ -16,7 +16,7 @@ const S = {
   ws: null, wsUp: false, everUp: false, retry: 0, retryAt: 0, snap: false,
   conn: { state: 'disconnected' }, me: {}, users: new Map(), channels: [],
   convs: new Map(), pending: new Map(), unread: new Map(),
-  call: null, callStart: 0, floors: new Map(), settings: {}, link: null, voice: false, discovered: [],
+  call: null, callStart: 0, floors: new Map(), settings: {}, link: null, voice: false, discovered: [], serving: null,
   cur: null, wantJoin: null, fromScreen: false, pttHeld: false, pttCid: null, pttKey: false,
 };
 let msgDirty = true, lastRenderedConv = null;
@@ -99,6 +99,7 @@ function handle(m) {
     case 'link': S.link = m.stats || null; break;
     case 'settings': S.settings = { ...S.settings, ...(m.settings || {}) }; break;
     case 'discovered': S.discovered = m.servers || []; break;
+    case 'serving': S.serving = m.invite ? { invite: m.invite, open: !!m.open } : null; break;
     case 'error': toast(m.text || 'Error', 'err'); break;
   }
   if ('voice_available' in m) S.voice = !!m.voice_available;
@@ -119,6 +120,7 @@ function applySnapshot(m) {
   S.settings = m.settings || {};
   S.link = m.link || null;
   S.discovered = m.discovered || [];
+  S.serving = m.serving || null;
   S.pttHeld = false;
   if (!convValid(S.cur)) S.cur = defaultConv();
   msgDirty = true;
@@ -307,7 +309,7 @@ function renderOverlays() {
   if (scr) {
     const el = $('connectState');
     el.className = `state${S.conn.error ? ' err' : ''}`;
-    el.textContent = st === 'connecting' ? `Connecting to ${S.conn.server_name || S.conn.server || 'server'}…`
+    el.textContent = st === 'connecting' ? `Connecting to ${S.conn.server_name || S.conn.server || 'server'}…${S.conn.error ? ` (last attempt: ${S.conn.error})` : ''}`
       : S.conn.error ? `Disconnected: ${S.conn.error}` : 'Not connected. Paste an invite or pick a LAN server.';
     $('cancelConnBtn').hidden = st !== 'connecting';
     const ul = $('discoList');
@@ -337,6 +339,11 @@ function renderSidebar() {
   $('meFp').textContent = S.me.fp || '';
   $('meFp').title = 'Your fingerprint';
   $('disconnectBtn').hidden = st === 'disconnected';
+  $('servingBox').hidden = !S.serving;
+  if (S.serving) {
+    $('servingLabel').textContent = `Hosting a relay${S.serving.open ? ' (open network)' : ''} · invite:`;
+    $('servingInvite').textContent = S.serving.invite;
+  }
   if (!changed('side', [S.channels, S.cur, [...S.unread], [...S.floors], [...S.users.values()], S.me])) return;
 
   const badge = (conv) => { const n = S.unread.get(conv); return n ? h('span', { class: 'badge' }, n > 99 ? '99+' : n) : null; };
@@ -535,6 +542,11 @@ function bind() {
   });
   $('cancelConnBtn').onclick = () => { S.fromScreen = false; send({ op: 'disconnect' }); };
   $('scanBtn').onclick = () => send({ op: 'discover' });
+  $('copyInviteBtn').onclick = () => {
+    if (!S.serving) return;
+    navigator.clipboard?.writeText(S.serving.invite).then(() => toast('Invite copied'), () => toast('Copy failed: select the text manually', 'err'))
+      ?? toast('Clipboard unavailable: select the text manually', 'err');
+  };
 
   // voice
   $('callBtn').onclick = () => {

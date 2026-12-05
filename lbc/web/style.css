@@ -70,6 +70,9 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--acc); outli
 #joinForm { padding: 6px 12px; }
 #joinForm input { flex: 1; }
 .side-foot { margin-top: auto; padding: 10px 6px; }
+.serving { padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.serving button { min-height: 0; padding: 2px 8px; font-size: 12px; }
+.serving .invite { margin-top: 4px; word-break: break-all; max-height: 4.4em; overflow-y: auto; user-select: all; }
 #scrim { display: none; }
 
 /* main */
