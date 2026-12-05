@@ -9,3 +9,6 @@ dist/
 *.key
 keys/
 .lbc/
+docker/.env
+docker/secrets/
+*.psk
