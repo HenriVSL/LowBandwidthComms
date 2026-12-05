@@ -166,7 +166,8 @@ Unknown frame types are skipped using `len` (forward compatibility).
 - Fast retransmit: a seq is retransmitted once early when 3 higher seqs are SACKed.
 - ACK policy: delayed up to `ack_delay`, piggybacked on any outgoing DATA; immediate when
   a gap / out-of-order packet is seen. Duplicate REL ⇒ re-ACK.
-- Flow/congestion: at most `window` unacked REL packets in flight. AIMD: on RTO timeout
+- Flow/congestion: at most `window` unacked datagrams carrying REL frames in flight (and the
+  in-flight seq range is kept within what the SACK bitmap can describe). AIMD: on RTO timeout
   `cwnd = max(2, cwnd/2)`, +1 per window of ACKed packets, never above `window`.
 - **Pacing**: token bucket at `rate_bps` counting full datagram size + 28 bytes IP/UDP;
   `rate_bps = 0` means unpaced. The client advertises its downlink rate in its hello so the
@@ -211,6 +212,7 @@ boot; epoch = random u32): `uid` (user, one per client static key), `cid` (chann
 
 - Client hello (msg1, after the 8-byte timestamp): `[proto_ver=1, name:str, down_bps:int]`
 - Server response (msg2): `[epoch:int, uid:int, server_name:str]`
+- Both are encoded exactly like reliable messages (`flags:u8 ‖ msgpack array`, see above).
 
 ### 5.2 Messages
 
