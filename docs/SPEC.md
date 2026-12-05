@@ -373,6 +373,17 @@ Daemon → UI (`ev`):
 - `error`: `{ev, text}`
 
 `conversations` in the snapshot: `{ "<conv>": [msg, …] }` (oldest first).
+`floors` in the snapshot: `{ "<cid>": holder_uid | null }`.
+
+Clarifications (as implemented by the UI):
+- The daemon chooses `cmid`. On `{op:"send"}` it immediately emits `message` with
+  `pending:true, eid:null, from:<my uid>, cmid`, then `message_ack` when S_SEND_ACK arrives.
+  The UI dedupes by `eid`, so also forwarding the server's own MSG event is fine.
+- Name changes arrive as `{op:"settings", settings:{name}}` (`set_name` also accepted);
+  the daemon echoes the new name via `conn.me` and `users`.
+- Call ended ⇒ `{ev:"call", call:null, reason}`. `hangup` carries no call_id.
+- `voice_available` is in the snapshot (and may be repeated on `settings`).
+- PTT busy ⇒ plain `error` event.
 
 UI → daemon (`op`):
 - `{op:"connect", invite}` · `{op:"connect_discovered", host, port}` (open servers only) · `{op:"disconnect"}`

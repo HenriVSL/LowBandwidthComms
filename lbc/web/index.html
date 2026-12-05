@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>LBC</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="side-head">
+      <div class="conn"><span id="connDot" class="dot"></span><span id="connText">offline</span></div>
+      <div id="serverName" class="server-name"></div>
+    </div>
+    <div class="me">
+      <div class="me-info"><div id="meName" class="me-name"></div><div id="meFp" class="fp mono"></div></div>
+      <button id="settingsBtn" type="button" title="Settings">Settings</button>
+    </div>
+    <section>
+      <h3>Channels</h3>
+      <ul id="channelList" class="list"></ul>
+      <form id="joinForm" class="row">
+        <input id="joinInput" placeholder="join / create channel" maxlength="32" autocomplete="off" spellcheck="false">
+        <button type="submit">Join</button>
+      </form>
+      <ul id="otherChannels" class="list other"></ul>
+    </section>
+    <section>
+      <h3>Direct</h3>
+      <ul id="userList" class="list"></ul>
+    </section>
+    <div class="side-foot"><button id="disconnectBtn" type="button" class="link">Disconnect from server</button></div>
+  </aside>
+  <div id="scrim"></div>
+
+  <main id="main">
+    <header id="convHead">
+      <button id="menuBtn" type="button" aria-label="Menu">&#9776;</button>
+      <div class="title"><div id="convTitle"></div><div id="convSub" class="sub"></div></div>
+      <div class="voice">
+        <span id="floorInfo" class="floor"></span>
+        <span id="meter" class="meter" hidden><i></i></span>
+        <button id="callBtn" type="button" hidden>Call</button>
+        <button id="pttBtn" type="button" class="ptt" hidden>Hold to talk</button>
+        <button id="leaveBtn" type="button" class="link" hidden title="Leave channel">Leave</button>
+      </div>
+    </header>
+    <div id="callBar" class="bar" hidden>
+      <span id="callText"></span>
+      <span class="grow"></span>
+      <button id="acceptBtn" type="button" class="ok">Accept</button>
+      <button id="declineBtn" type="button" class="danger">Decline</button>
+      <button id="hangupBtn" type="button" class="danger">Hang up</button>
+    </div>
+    <div id="banner" class="bar warn" hidden></div>
+    <div id="messages" role="log" aria-live="polite"></div>
+    <form id="composer">
+      <textarea id="input" rows="1" maxlength="2000" placeholder="Message" autocomplete="off"></textarea>
+      <button id="sendBtn" type="submit">Send</button>
+      <div id="charInfo" class="hint"></div>
+    </form>
+    <footer id="statusBar"></footer>
+  </main>
+</div>
+
+<div id="connectScreen" class="overlay" hidden>
+  <div class="card">
+    <h1>LBC</h1>
+    <p class="sub">Low Bandwidth Comms</p>
+    <div id="connectState" class="state"></div>
+    <form id="inviteForm">
+      <label for="inviteInput">Invite string</label>
+      <textarea id="inviteInput" rows="3" placeholder="lbc1:..." spellcheck="false" autocomplete="off"></textarea>
+      <div class="row end"><button id="cancelConnBtn" type="button" class="link" hidden>Cancel</button><button type="submit" class="primary">Connect</button></div>
+    </form>
+    <div class="row between"><h3>LAN servers</h3><button id="scanBtn" type="button">Scan</button></div>
+    <ul id="discoList" class="list disco"></ul>
+  </div>
+</div>
+
+<div id="daemonDown" class="overlay" hidden>
+  <div class="card"><h2>Local daemon unreachable</h2><p id="daemonDownText" class="sub"></p></div>
+</div>
+
+<dialog id="settingsDlg">
+  <form id="settingsForm">
+    <h2>Settings</h2>
+    <label>Name <input name="name" maxlength="64" autocomplete="off"></label>
+    <label>Link profile
+      <select name="profile"><option value="lan">lan</option><option value="broadband">broadband</option><option value="satcom">satcom</option><option value="narrow">narrow</option></select>
+    </label>
+    <div class="row2">
+      <label>Rate bps (0 = unpaced) <input name="rate_bps" type="number" min="0" step="100"></label>
+      <label>MTU bytes <input name="mtu" type="number" min="128" max="1400" step="1"></label>
+    </div>
+    <div class="row2">
+      <label>Voice mode
+        <select name="voice_mode"><option>3200</option><option>2400</option><option>1600</option><option>1400</option><option>1300</option><option>1200</option><option>700C</option></select>
+      </label>
+      <label>Voice bundle ms <input name="voice_bundle_ms" type="number" min="20" max="1000" step="20"></label>
+    </div>
+    <label class="check"><input name="vox" type="checkbox"> VOX (don't send silence)</label>
+    <label class="check"><input name="redundancy" type="checkbox"> Redundancy (FEC, doubles voice bandwidth)</label>
+    <p id="voiceHint" class="hint"></p>
+    <div class="row end"><button type="button" id="settingsCancel" class="link">Cancel</button><button type="submit" class="primary">Save</button></div>
+  </form>
+</dialog>
+
+<div id="toasts"></div>
+</body>
+</html>
