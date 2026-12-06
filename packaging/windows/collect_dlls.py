@@ -1,8 +1,8 @@
 """Copy a DLL and, recursively, every DLL it imports that lives in the search directories
-(e.g. MSYS2's mingw64/bin) into a destination directory. Imports not found there are
+(e.g. MSYS2's ucrt64/bin) into a destination directory. Imports not found there are
 taken to be Windows system DLLs (KERNEL32, msvcrt, api-ms-win-*, ...) and are skipped.
 
-    python collect_dlls.py --search C:/msys64/mingw64/bin --dest build/bundle-libs libcodec2.dll
+    python collect_dlls.py --search C:/msys64/ucrt64/bin --dest build/bundle-libs libcodec2.dll
 
 Reads PE import tables with ``pefile`` (a PyInstaller dependency on Windows), so it runs
 on any OS and needs no MSYS2 tools.

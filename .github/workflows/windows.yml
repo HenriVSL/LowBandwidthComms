@@ -34,9 +34,9 @@ jobs:
         id: msys2
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true      # the bundled package db can predate the codec2 package
-          install: mingw-w64-x86_64-codec2
+          install: mingw-w64-ucrt-x86_64-codec2   # codec2 is not built for mingw64
 
       - name: Install LBC (dev extras)
         run: |
@@ -46,7 +46,7 @@ jobs:
       - name: Tests
         env:
           # voice tests run against the MSYS2 build of libcodec2
-          LBC_CODEC2_LIB: ${{ steps.msys2.outputs.msys2-location }}\mingw64\bin\libcodec2.dll
+          LBC_CODEC2_LIB: ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin\libcodec2.dll
           LBC_GUI_TEST: "1"
         run: |
           python -m lbc.cli info

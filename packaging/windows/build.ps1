@@ -5,7 +5,7 @@
 .DESCRIPTION
   1. Creates a venv (build\venv-win) with Python 3.13 and installs LBC + PyInstaller.
   2. Stages libcodec2.dll and the mingw runtime DLLs it needs in build\bundle-libs, taken
-     from an MSYS2 MINGW64 installation (installing mingw-w64-x86_64-codec2 with pacman if
+     from an MSYS2 UCRT64 installation (installing mingw-w64-ucrt-x86_64-codec2 with pacman if
      it is missing) or from -Codec2Dir.
   3. Runs PyInstaller on packaging\windows\lbc.spec.
   4. Checks the result (lbc-cli.exe info --require-codec2) and zips it.
@@ -72,14 +72,14 @@ if (-not $NoCodec2) {
         $bin = (Resolve-Path $Codec2Dir).Path
     } else {
         if (-not $Msys2Root) { $Msys2Root = if ($env:MSYS2_ROOT) { $env:MSYS2_ROOT } else { "C:\msys64" } }
-        $bin = Join-Path $Msys2Root "mingw64\bin"
+        $bin = Join-Path $Msys2Root "ucrt64\bin"
         if (-not (Test-Path (Join-Path $bin "libcodec2.dll"))) {
             $bash = Join-Path $Msys2Root "usr\bin\bash.exe"
             if (-not (Test-Path $bash)) {
                 throw "MSYS2 not found at $Msys2Root (install it from https://www.msys2.org/, pass -Msys2Root, -Codec2Dir, or -NoCodec2)"
             }
-            Write-Host "Installing mingw-w64-x86_64-codec2 with MSYS2 pacman..."
-            Invoke-Checked $bash @("-lc", "pacman -S --noconfirm --needed mingw-w64-x86_64-codec2")
+            Write-Host "Installing mingw-w64-ucrt-x86_64-codec2 with MSYS2 pacman..."
+            Invoke-Checked $bash @("-lc", "pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-codec2")
         }
     }
     $codec2 = Get-ChildItem -Path $bin -Filter "libcodec2*.dll" | Select-Object -First 1
