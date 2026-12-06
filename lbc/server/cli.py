@@ -7,11 +7,10 @@ import base64
 import logging
 import os
 import secrets
-import signal
 import sys
 from pathlib import Path
 
-from lbc import identity
+from lbc import identity, oscompat
 from lbc.transport import PROFILES
 
 log = logging.getLogger("lbc.server")
@@ -168,15 +167,12 @@ async def run_server(cfg, print_invite: bool) -> None:
         print(f"invite:      {relay.invite()}", flush=True)
 
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, RuntimeError):
-            pass
+    # SIGINT/SIGTERM via the loop on POSIX; signal.signal (incl. SIGBREAK) on Windows.
+    restore = oscompat.install_stop_handlers(asyncio.get_running_loop(), stop.set)
     try:
         await stop.wait()
     finally:
+        restore()
         print("shutting down", flush=True)
         await relay.stop()
 

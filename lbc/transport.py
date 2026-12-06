@@ -29,6 +29,7 @@ from dataclasses import dataclass, replace as _dc_replace
 from typing import Callable
 
 from lbc import crypto, identity, wire
+from lbc.oscompat import disable_udp_connreset
 
 log = logging.getLogger(__name__)
 
@@ -128,10 +129,19 @@ class _UdpProtocol(asyncio.DatagramProtocol):
         self.ep = ep
 
     def datagram_received(self, data, addr):
+        if not data or not addr:      # Windows proactor may report (b"", None) after an error
+            return
         self.ep._on_packet(data, (addr[0], addr[1]))
 
     def error_received(self, exc):
-        log.debug("UDP error: %s", exc)
+        # e.g. ConnectionResetError (WSAECONNRESET) on Windows after an ICMP port
+        # unreachable for an earlier send, or ECONNREFUSED on Linux. Never fatal: the
+        # endpoint serves many peers and the ARQ / keepalives deal with dead ones.
+        log.debug("UDP error (ignored): %r", exc)
+
+    def connection_lost(self, exc):
+        if exc is not None and not self.ep.closed:
+            log.warning("UDP socket closed unexpectedly: %r", exc)
 
 
 class _Attempt:
@@ -193,6 +203,8 @@ class Endpoint:
             transport, _ = await ep._loop.create_datagram_endpoint(
                 lambda: _UdpProtocol(ep), local_addr=tuple(bind), allow_broadcast=True)
             ep._udp = transport
+            # Windows: keep ICMP unreachable from turning into WSAECONNRESET on receive.
+            disable_udp_connreset(transport.get_extra_info("socket"))
         return ep
 
     @property

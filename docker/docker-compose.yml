@@ -1,17 +1,26 @@
-# LBC relay server.  Run from this directory:  docker compose up -d --build
+# LBC relay server.  Run from this directory:  docker compose up -d
+#
+# Uses the published image ghcr.io/henrivsl/lowbandwidthcomms:latest by default.
+# To build from this checkout instead (image tag lbc-server:dev):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# (or set LBC_IMAGE=<any tag> in docker/.env to run another image / version, e.g. :v0.1.0)
 #
 # The server key and network PSK must stay the same across restarts, otherwise every
 # invite becomes invalid. Create them once (on a machine with lbc installed, or with the
 # image itself):
 #
-#   docker run --rm --entrypoint lbc lbc-server:dev keygen          # -> "private: <base64>"
-#   docker run --rm --entrypoint lbc lbc-server:dev keygen --psk    # -> "psk: <base64>"
+#   docker run --rm --entrypoint lbc ghcr.io/henrivsl/lowbandwidthcomms keygen        # -> "private: <base64>"
+#   docker run --rm --entrypoint lbc ghcr.io/henrivsl/lowbandwidthcomms keygen --psk  # -> "psk: <base64>"
 #
 # Option A (default below) - environment variables. Put them in docker/.env (chmod 600):
 #
 #   LBC_SERVER_KEY=<base64 private key>
-#   LBC_PSK=<base64 psk>
+#   LBC_PSK=<base64 psk>        # open mode (no PSK): AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 #   LBC_PUBLIC_HOST=relay.example.org
+#   # optional: LBC_NAME, LBC_PROFILE, LBC_PUBLIC_PORT (port in the invite),
+#   #           LBC_HOST_PORT (UDP port published on this host; default LBC_PUBLIC_PORT)
 #
 # Option B - read-only files under ./secrets (docker/secrets/server.key, server.psk, each
 # one line of base64 as written by `lbc keygen -o FILE` / `lbc keygen --psk -o FILE`).
@@ -19,23 +28,22 @@
 #   sudo chown 10001:10001 secrets/server.key secrets/server.psk && chmod 400 secrets/*
 # then comment out the `environment:` key/psk lines, uncomment `volumes:` and add
 # `--key /run/secrets/server.key --psk /run/secrets/server.psk` to `command:`.
+# (The image's HEALTHCHECK also reads those two paths.)
 #
 # Without either, the server generates a temporary key + PSK and prints a warning; the
 # invite printed in the log is only valid until the container restarts.
 #
 # Get the invite to hand out:  docker compose logs lbc-server | grep invite
+# Check it:                    docker compose exec lbc-server python -m lbc.probe --local
 
 name: lbc
 
 services:
   lbc-server:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    image: lbc-server:dev
+    image: ${LBC_IMAGE:-ghcr.io/henrivsl/lowbandwidthcomms:latest}
     restart: unless-stopped
     ports:
-      - "${LBC_PUBLIC_PORT:-47800}:47800/udp"
+      - "${LBC_HOST_PORT:-${LBC_PUBLIC_PORT:-47800}}:47800/udp"
     environment:
       LBC_SERVER_KEY: ${LBC_SERVER_KEY:-}
       LBC_PSK: ${LBC_PSK:-}

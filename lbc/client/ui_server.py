@@ -9,13 +9,41 @@ import asyncio
 import ipaddress
 import json
 import logging
+import sys
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
 log = logging.getLogger(__name__)
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+def _find_web_dir() -> Path:
+    """lbc/web next to the package; in a PyInstaller bundle it is unpacked under
+    ``sys._MEIPASS/lbc/web`` (normally the same path, but be explicit)."""
+    here = Path(__file__).resolve().parent.parent / "web"
+    if here.is_dir():
+        return here
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass and (Path(meipass) / "lbc" / "web").is_dir():
+        return Path(meipass) / "lbc" / "web"
+    return here
+
+
+WEB_DIR = _find_web_dir()
+# Explicit types for the UI's files: on Windows, mimetypes consults the registry, where
+# ".js" is often mapped to text/plain, and browsers refuse to load an AudioWorklet module
+# served with a non-JavaScript type.
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".webmanifest": "application/manifest+json",
+    ".wasm": "application/wasm",
+}
 AUDIO_IN = 0x01
 AUDIO_OUT = b"\x02"
 QUEUE_MAX = 2000          # per-tab outbound backlog (events + audio)
@@ -124,7 +152,11 @@ def _static_handler(web_dir: Path):
         name = request.match_info.get("name") or "index.html"
         if name not in files:
             raise web.HTTPNotFound()
-        return web.FileResponse(web_dir / name, headers={"Cache-Control": "no-cache"})
+        headers = {"Cache-Control": "no-cache"}
+        ctype = CONTENT_TYPES.get(Path(name).suffix.lower())
+        if ctype:
+            headers["Content-Type"] = ctype
+        return web.FileResponse(web_dir / name, headers=headers)
     return handler
 
 

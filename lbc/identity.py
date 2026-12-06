@@ -10,6 +10,7 @@ from pathlib import Path
 import msgpack
 
 from lbc import crypto
+from lbc.oscompat import chmod_private
 
 OPEN_PSK: bytes = bytes(32)
 INVITE_PREFIX = "lbc1:"
@@ -44,12 +45,13 @@ def save_key(path, priv: bytes) -> None:
         raise ValueError("private key must be 32 bytes")
     p = Path(path).expanduser()
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # O_BINARY: no "\r\n" translation on Windows (0 elsewhere)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd, base64.b64encode(priv) + b"\n")
     finally:
         os.close(fd)
-    os.chmod(p, 0o600)
+    chmod_private(p)              # no-op on Windows (per-user ACLs on the profile dir)
 
 
 def load_or_create_key(path: str | Path) -> bytes:

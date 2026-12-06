@@ -54,7 +54,10 @@ lbc/
   transport.py      Endpoint / Session: UDP, handshake, ARQ, pacing, priorities, keepalive
   netsim.py         in-process simulated network (latency/jitter/loss/bandwidth) for tests
   messages.py       application message codes + encode/decode (msgpack + optional deflate)
-  codec2.py         ctypes binding to libcodec2
+  codec2.py         ctypes binding to libcodec2 ($LBC_CODEC2_LIB, PyInstaller bundle, system names)
+  paths.py          per-user config dir (~/.config/lbc; Windows %APPDATA%\lbc; $LBC_CONFIG_DIR)
+  oscompat.py       POSIX/Windows differences: file modes, stop signals, UDP connreset
+  winapp.py         Tk control window around the client daemon (LBC.exe on Windows)
   server/relay.py   relay state machine: users, channels, events, calls, floor control
   server/discovery.py  LAN beacon sender + listener
   server/cli.py     `lbc server`, `lbc keygen`, `lbc invite`
@@ -474,7 +477,8 @@ VOX (don't send silence) roughly halves average voice bandwidth in conversation.
 - Holds all state in memory; persists only identity key and `~/.config/lbc/client.json`
   (name, last invite, profile + overrides, voice settings). The config holds the invite
   (PSK), so it is written mode 0600 via a fresh uniquely named temp file (`O_EXCL`,
-  `fchmod 0600`) and an atomic rename.
+  `fchmod 0600`) and an atomic rename. On Windows the directory is `%APPDATA%\lbc` and POSIX
+  modes are not applied (the user profile's ACLs keep it private).
 - Reconnects automatically; re-syncs with `(epoch, last_eid)`.
 
 ### 8.1 WebSocket — text frames (JSON)

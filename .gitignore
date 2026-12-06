@@ -12,3 +12,11 @@ keys/
 docker/.env
 docker/secrets/
 *.psk
+# Android
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/codec2/build/
+android/local.properties
+android/.idea/

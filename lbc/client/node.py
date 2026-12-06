@@ -34,12 +34,14 @@ from typing import Any, Awaitable, Callable
 from lbc import codec2 as _c2
 from lbc import identity
 from lbc import messages as M
+from lbc import paths
 from lbc.client.voice import VoiceRx, VoiceTx
+from lbc.oscompat import fchmod_private
 from lbc.transport import PROFILES, Endpoint, LinkProfile
 
 log = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_PATH = Path("~/.config/lbc/client.json")
+DEFAULT_CONFIG_PATH = paths.config_dir() / "client.json"
 CONV_CAP = 1000
 MAX_TEXT = 2000
 BACKOFF_MIN = 1.0
@@ -84,7 +86,7 @@ def _is_int(v) -> bool:
 # ------------------------------------------------------------------------------ config
 
 class ClientConfig:
-    """Persistent client settings (``~/.config/lbc/client.json``).
+    """Persistent client settings (``client.json`` in ``lbc.paths.config_dir()``).
 
     ``overrides`` holds LinkProfile fields that differ from the chosen profile's preset
     (the UI exposes mtu, rate_bps, voice_mode, voice_bundle_ms; any other LinkProfile field
@@ -147,7 +149,7 @@ class ClientConfig:
             fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp",
                                        dir=self.path.parent)
             with os.fdopen(fd, "w") as f:
-                os.fchmod(f.fileno(), 0o600)
+                fchmod_private(f.fileno())   # 0600; no-op on Windows
                 json.dump(self.to_dict(), f, indent=2)
             os.replace(tmp, self.path)
             tmp = None
@@ -417,6 +419,12 @@ class ClientNode:
     def set_serving(self, invite: str, open_: bool) -> None:
         self.serving = {"invite": invite, "open": bool(open_)}
         self.emit({"ev": "serving", **self.serving})
+
+    def clear_serving(self) -> None:
+        """The embedded relay was stopped (the UI hides the invite box)."""
+        if self.serving is not None:
+            self.serving = None
+            self.emit({"ev": "serving", "invite": None, "open": False})
 
     # ------------------------------------------------------------------ connection
 

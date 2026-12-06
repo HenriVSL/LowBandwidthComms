@@ -1,11 +1,14 @@
 import base64
 import os
 import stat
+import sys
 
 import pytest
 
 from lbc import identity
 from lbc.identity import Invite
+
+POSIX_MODES = sys.platform != "win32"   # Windows has no POSIX file modes (ACLs instead)
 
 
 def test_keys(tmp_path):
@@ -16,7 +19,7 @@ def test_keys(tmp_path):
     p = tmp_path / "sub" / "id.key"
     identity.save_key(p, priv)
     assert identity.load_key(p) == priv
-    assert stat.S_IMODE(os.stat(p).st_mode) == 0o600
+    assert not POSIX_MODES or stat.S_IMODE(os.stat(p).st_mode) == 0o600
     assert base64.b64decode(p.read_text().strip()) == priv
 
 
@@ -24,7 +27,7 @@ def test_load_or_create(tmp_path):
     p = tmp_path / "cfg" / "identity.key"
     k1 = identity.load_or_create_key(p)
     assert p.exists()
-    assert stat.S_IMODE(os.stat(p).st_mode) == 0o600
+    assert not POSIX_MODES or stat.S_IMODE(os.stat(p).st_mode) == 0o600
     assert identity.load_or_create_key(p) == k1
     assert identity.load_or_create_key(str(p)) == k1
 

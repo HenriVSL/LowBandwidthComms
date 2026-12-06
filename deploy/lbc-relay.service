@@ -1,0 +1,75 @@
+# LBC relay as a systemd service, without Docker. See DEPLOY.md, "systemd without Docker".
+#
+# One-time setup (as root):
+#   python3 -m venv /opt/lbc-relay
+#   /opt/lbc-relay/bin/pip install 'lbc @ git+https://github.com/HenriVSL/LowBandwidthComms'
+#       (or a wheel from the GitHub release: /opt/lbc-relay/bin/pip install lbc-*.whl)
+#   install -d -m 700 /etc/lbc
+#   /opt/lbc-relay/bin/lbc keygen -o /etc/lbc/server.key          # once! (mode 600)
+#   /opt/lbc-relay/bin/lbc keygen --psk -o /etc/lbc/server.psk    # once! (mode 600)
+#   printf 'LBC_PUBLIC_HOST=relay.example.org\n' > /etc/lbc/lbc.env
+#   cp lbc-relay.service /etc/systemd/system/ && systemctl daemon-reload
+#   systemctl enable --now lbc-relay
+#   journalctl -u lbc-relay | grep invite:
+#
+# The key + PSK files are read by systemd (as root) and handed to the service through
+# $CREDENTIALS_DIRECTORY (%d); the service itself runs as an unprivileged dynamic user
+# that cannot read /etc/lbc. If a file is missing the service fails to start (it never
+# invents a new key, which would invalidate every invite).
+# Open mode instead of a PSK: drop the server.psk LoadCredential line and replace
+# `--psk %d/server.psk` with `--open`.
+# pipx instead of a venv: point ExecStart at the pipx-installed `lbc` binary.
+
+[Unit]
+Description=LBC relay server (Low Bandwidth Comms)
+Documentation=https://github.com/HenriVSL/LowBandwidthComms/blob/main/DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+# Defaults; override any of them in /etc/lbc/lbc.env (KEY=value lines).
+Environment=LBC_NAME=lbc LBC_PROFILE=broadband LBC_PORT=47800 LBC_PUBLIC_PORT=47800 LBC_PUBLIC_HOST=
+EnvironmentFile=-/etc/lbc/lbc.env
+LoadCredential=server.key:/etc/lbc/server.key
+LoadCredential=server.psk:/etc/lbc/server.psk
+ExecStart=/opt/lbc-relay/bin/lbc server --port ${LBC_PORT} \
+    --key %d/server.key --psk %d/server.psk \
+    --name ${LBC_NAME} --profile ${LBC_PROFILE} \
+    --public-host ${LBC_PUBLIC_HOST} --public-port ${LBC_PUBLIC_PORT} --print-invite
+Restart=on-failure
+RestartSec=5
+
+# --- sandboxing -------------------------------------------------------------------------
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+# All relay state is in RAM; bounded by its own limits (SPEC §7). Raise for big networks.
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

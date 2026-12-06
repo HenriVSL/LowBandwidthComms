@@ -1,0 +1,83 @@
+name: windows
+
+# Windows: run the test suite, build LBC-windows-x64.zip (LBC.exe + lbc-cli.exe, with
+# libcodec2 from MSYS2) and upload it as an artifact. On a v* tag the zip is also attached
+# to the GitHub release (created if missing; release.yml may create it concurrently).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write          # release upload on tags
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install MSYS2 + codec2
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-codec2
+
+      - name: Install LBC (dev extras)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Tests
+        env:
+          # voice tests run against the MSYS2 build of libcodec2
+          LBC_CODEC2_LIB: ${{ steps.msys2.outputs.msys2-location }}\mingw64\bin\libcodec2.dll
+          LBC_GUI_TEST: "1"
+        run: |
+          python -m lbc.cli info
+          python -m pytest -q
+
+      - name: Build LBC-windows-x64.zip
+        run: >
+          ./packaging/windows/build.ps1
+          -Python python
+          -Msys2Root "${{ steps.msys2.outputs.msys2-location }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LBC-windows-x64
+          path: dist/LBC-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Attach to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          for ($i = 1; $i -le 5; $i++) {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -ne 0) {
+              # may lose a race with release.yml creating the same release; then retry
+              gh release create $tag --title $tag --generate-notes --verify-tag
+            }
+            gh release upload $tag dist/LBC-windows-x64.zip --clobber
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds (5 * $i)
+          }
+          exit 1

@@ -6,6 +6,7 @@ Layer 2: end to end with the real relay over the netsim (two nodes + Relay).
 import asyncio
 import json
 import struct
+import sys
 import time
 
 import pytest
@@ -305,9 +306,12 @@ async def test_settings_profile_rate_name_and_persistence(tmp_path):
     assert saved["voice"] == {"vox": True, "redundancy": True}
     cfg2 = ClientConfig.load(tmp_path / "client.json")
     assert cfg2.settings() == n.config.settings()
-    assert (tmp_path / "client.json").stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":                 # no POSIX file modes on Windows
+        assert (tmp_path / "client.json").stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="POSIX file modes / umask; on Windows the profile ACLs apply")
 def test_config_saved_0600_despite_stale_tmp(tmp_path):
     import os
     path = tmp_path / "client.json"

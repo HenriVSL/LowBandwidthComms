@@ -57,7 +57,7 @@ class BeaconSender:
         try:
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
-        except OSError as e:
+        except (OSError, AttributeError) as e:
             log.debug("beacon multicast setsockopt failed: %s", e)
         return s
 
@@ -105,24 +105,31 @@ class BeaconSender:
 
 
 def _listen_socket(port: int) -> socket.socket:
+    """UDP socket bound to ``port`` on all interfaces, in the beacon multicast group if
+    possible. Every option is best effort (Windows has no SO_REUSEPORT; multicast may be
+    unavailable): only a failing bind() is an error."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    if hasattr(socket, "SO_REUSEPORT"):
+    try:
+        # SO_REUSEADDR lets several local listeners share the port (on Windows it is the
+        # only way; there SO_REUSEPORT does not exist).
+        opts = [(socket.SO_REUSEADDR, 1), (socket.SO_BROADCAST, 1)]
+        if hasattr(socket, "SO_REUSEPORT"):
+            opts.insert(1, (socket.SO_REUSEPORT, 1))
+        for opt, val in opts:
+            try:
+                s.setsockopt(socket.SOL_SOCKET, opt, val)
+            except OSError as e:
+                log.debug("discovery setsockopt(%s) failed: %s", opt, e)
+        s.bind(("", port))
         try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except OSError:
-            pass
-    try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    except OSError:
-        pass
-    s.bind(("", port))
-    try:
-        mreq = struct.pack("4s4s", socket.inet_aton(MCAST_GROUP), socket.inet_aton("0.0.0.0"))
-        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-    except OSError as e:
-        log.debug("cannot join multicast group %s: %s", MCAST_GROUP, e)
-    s.setblocking(False)
+            mreq = struct.pack("4s4s", socket.inet_aton(MCAST_GROUP), socket.inet_aton("0.0.0.0"))
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        except (OSError, AttributeError) as e:
+            log.debug("cannot join multicast group %s (broadcast only): %s", MCAST_GROUP, e)
+        s.setblocking(False)
+    except BaseException:
+        s.close()
+        raise
     return s
 
 
@@ -155,7 +162,7 @@ class _Collector(asyncio.DatagramProtocol):
                            "open": bool(open_), "pubkey": pub, "fp": identity.fingerprint(pub)}
 
     def error_received(self, exc):
-        log.debug("discovery listener error: %s", exc)
+        log.debug("discovery listener error (ignored): %r", exc)
 
 
 async def discover(timeout: float = 2.0, port: int = DISCOVERY_PORT,
@@ -169,7 +176,13 @@ async def discover(timeout: float = 2.0, port: int = DISCOVERY_PORT,
     except OSError as e:
         log.warning("discovery: cannot listen on UDP %d: %s", port, e)
         return []
-    transport, proto = await loop.create_datagram_endpoint(lambda: _Collector(limit), sock=sock)
+    try:
+        transport, proto = await loop.create_datagram_endpoint(lambda: _Collector(limit),
+                                                               sock=sock)
+    except OSError as e:
+        sock.close()
+        log.warning("discovery: cannot listen on UDP %d: %s", port, e)
+        return []
     try:
         await asyncio.sleep(timeout)
     finally:

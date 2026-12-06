@@ -12,10 +12,15 @@ tests
 tools
 docs
 docker
+deploy
+packaging
+android
+.github
+*.md
 # never bake secrets into an image
 **/secrets
 **/*.key
 **/*.psk
 keys
 .lbc
-.env
+**/.env

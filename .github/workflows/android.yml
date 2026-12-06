@@ -1,0 +1,52 @@
+name: android
+
+on:
+  push:
+    paths: ["android/**", "lbc/**", ".github/workflows/android.yml"]
+  pull_request:
+    paths: ["android/**", "lbc/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Chaquopy's buildPython must match the app's Python version (3.13).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platforms;android-37.0
+            build-tools;37.0.0
+            ndk;28.2.13676358
+            cmake;3.22.1
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache codec2 source tarball
+        uses: actions/cache@v4
+        with:
+          path: android/codec2/build/codec2-*.tar.gz
+          key: codec2-${{ hashFiles('android/codec2/build.sh') }}
+
+      - name: Build debug APK
+        run: ./gradlew --no-daemon assembleDebug -Plbc.buildPython="$(command -v python3.13 || command -v python3)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lbc-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

@@ -1,5 +1,8 @@
 """ctypes binding to the system libcodec2 (SPEC §6.1, §10.5).
 
+Library lookup order: ``$LBC_CODEC2_LIB``, a PyInstaller bundle, ``find_library``, the
+platform's usual names, plain ``libcodec2.so`` (see ``candidates()``).
+
 Voice is optional: importing this module never fails. ``available()`` tells whether the
 shared library could be loaded; ``Codec2(...)`` raises ``RuntimeError`` when it cannot.
 
@@ -10,10 +13,11 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
 import sys
 import threading
 
-__all__ = ["available", "load_error", "MODES", "MODE_NAMES", "MODE_INFO", "mode_number",
+__all__ = ["available", "load_error", "candidates", "MODES", "MODE_NAMES", "MODE_INFO", "mode_number",
            "mode_name", "Codec2"]
 
 SAMPLE_RATE = 8000
@@ -42,13 +46,97 @@ MODE_INFO: dict[int, tuple[int, int]] = {
     8: (40, 4),
 }
 
-_LIB_CANDIDATES = ("libcodec2.so.1.2", "libcodec2.so.1", "libcodec2.so", "libcodec2.dylib",
-                   "codec2.dll", "libcodec2.dll")
+ENV_LIB = "LBC_CODEC2_LIB"     # full path or library name; tried first
+
+_POSIX_NAMES = ("libcodec2.so.1.2", "libcodec2.so.1")
+_WINDOWS_NAMES = ("libcodec2.dll", "codec2.dll", "libcodec2-1.dll")
+_MAC_NAMES = ("libcodec2.dylib", "libcodec2.1.dylib")
+_LAST_RESORT = ("libcodec2.so",)   # unversioned name (Android jniLibs, dev installs)
 
 _lib = None
 _load_error: str | None = None
 _load_tried = False
 _load_lock = threading.Lock()
+_dll_dirs: list = []              # keep os.add_dll_directory handles alive
+
+
+def _platform_names(platform: str) -> tuple[str, ...]:
+    if platform == "win32":
+        return _WINDOWS_NAMES
+    if platform == "darwin":
+        return _MAC_NAMES
+    return _POSIX_NAMES
+
+
+def _bundle_dirs() -> list[str]:
+    """Directories of a frozen (PyInstaller) app: the unpack dir and the exe's directory."""
+    if not getattr(sys, "frozen", False):
+        return []
+    dirs = []
+    for d in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.abspath(sys.executable))):
+        if d and d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+def _find_library(platform: str) -> list[str]:
+    names = ["codec2"] + (["libcodec2"] if platform == "win32" else [])
+    out = []
+    for n in names:
+        try:
+            found = ctypes.util.find_library(n)
+        except Exception:  # pragma: no cover - find_library can shell out and fail oddly
+            found = None
+        if found and found not in out:
+            out.append(found)
+    return out
+
+
+def candidates(*, environ=None, platform: str | None = None, bundle_dirs=None,
+               find_library=None) -> list[str]:
+    """Library names / paths to try, in order:
+
+    1. ``$LBC_CODEC2_LIB`` (full path or name)
+    2. next to a frozen app (``sys._MEIPASS``, the exe's directory), platform names
+    3. ``ctypes.util.find_library``
+    4. platform names (Windows ``libcodec2.dll``, ``codec2.dll``; Linux ``libcodec2.so.1.2``…)
+    5. plain ``libcodec2.so``
+
+    Keyword arguments exist for tests."""
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    bundle_dirs = _bundle_dirs() if bundle_dirs is None else bundle_dirs
+    found = _find_library(platform) if find_library is None else find_library(platform)
+    names: list[str] = []
+
+    def add(n):
+        if n and n not in names:
+            names.append(n)
+
+    add(environ.get(ENV_LIB, "").strip())
+    plat = _platform_names(platform)
+    for d in bundle_dirs:
+        for n in plat + _LAST_RESORT:
+            path = os.path.join(d, n)
+            if os.path.isfile(path):
+                add(path)
+    for n in found:
+        add(n)
+    for n in plat:
+        add(n)
+    for n in _LAST_RESORT:
+        add(n)
+    return names
+
+
+def _add_dll_dir(d: str) -> None:
+    """Windows: let DLLs in ``d`` (libcodec2's mingw runtime deps) resolve."""
+    if not d or not hasattr(os, "add_dll_directory"):
+        return
+    try:
+        _dll_dirs.append(os.add_dll_directory(d))
+    except OSError:
+        pass
 
 
 def _try_load():
@@ -57,19 +145,20 @@ def _try_load():
         if _load_tried:
             return _lib
         _load_tried = True
-        names = []
-        try:
-            found = ctypes.util.find_library("codec2")
-        except Exception:  # pragma: no cover - find_library can shell out and fail oddly
-            found = None
-        if found:
-            names.append(found)
-        names.extend(n for n in _LIB_CANDIDATES if n not in names)
+        if sys.platform == "win32":
+            for d in _bundle_dirs():
+                _add_dll_dir(d)
         errors = []
+        try:
+            names = candidates()
+        except Exception as e:  # pragma: no cover - defensive
+            names = []
+            errors.append(f"candidate lookup: {e}")
         for name in names:
+            _add_dll_dir(os.path.dirname(name))
             try:
                 lib = ctypes.CDLL(name)
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 errors.append(f"{name}: {e}")
                 continue
             try:
@@ -83,6 +172,13 @@ def _try_load():
         _load_error = "libcodec2 not found (" + "; ".join(errors) + ")" if errors else \
             "libcodec2 not found"
         return None
+
+
+def reset() -> None:
+    """Forget a previous load attempt (tests; or after setting $LBC_CODEC2_LIB at runtime)."""
+    global _lib, _load_error, _load_tried
+    with _load_lock:
+        _lib, _load_error, _load_tried = None, None, False
 
 
 def _setup(lib) -> None:
