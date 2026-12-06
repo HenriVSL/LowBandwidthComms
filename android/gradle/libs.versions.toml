@@ -1,0 +1,13 @@
+[versions]
+agp = "9.3.0"          # Chaquopy 17.2 supports AGP 7.3 - 9.5
+chaquopy = "17.2.0"
+activity = "1.13.0"
+coreKtx = "1.19.0"
+
+[libraries]
+androidx-activity = { group = "androidx.activity", name = "activity", version.ref = "activity" }
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+chaquopy = { id = "com.chaquo.python", version.ref = "chaquopy" }

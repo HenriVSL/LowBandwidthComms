@@ -15,7 +15,8 @@ LABEL org.opencontainers.image.title="lbc-relay" \
       org.opencontainers.image.url="https://github.com/HenriVSL/LowBandwidthComms" \
       org.opencontainers.image.documentation="https://github.com/HenriVSL/LowBandwidthComms/blob/main/DEPLOY.md" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.revision="${REVISION}"
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

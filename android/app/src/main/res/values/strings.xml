@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LBC</string>
+    <string name="channel_name">LBC connection</string>
+    <string name="notif_running">Running</string>
+    <string name="notif_starting">Starting…</string>
+    <string name="notif_voice">Voice active</string>
+    <string name="action_stop">Stop</string>
+    <string name="menu_serve">Host a LAN relay</string>
+    <string name="menu_serve_open">Open relay (no PSK)</string>
+    <string name="menu_reload">Reload UI</string>
+    <string name="menu_stop">Stop LBC and exit</string>
+    <string name="starting">Starting LBC daemon…</string>
+    <string name="start_failed">LBC daemon failed to start: %1$s</string>
+    <string name="no_invite">No lbc1: invite found in the shared text</string>
+    <string name="mic_denied">Microphone permission denied: voice transmit will not work</string>
+</resources>

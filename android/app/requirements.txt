@@ -1,0 +1,17 @@
+# Python deps of lbc (see ../../pyproject.toml), resolved for Chaquopy / Python 3.13.
+# Native packages are pinned to the Android wheels on Chaquopy's index
+# (https://chaquo.com/pypi-13.1/); Chaquopy's pip is --only-binary, the rest are pure-Python
+# wheels from PyPI. msgpack has no Android wheel: its pure-Python fallback is vendored in
+# src/main/python/msgpack (msgpack 1.2.4, Apache-2.0).
+cryptography==42.0.8
+cffi==1.17.1
+pycparser==3.12
+aiohttp==3.10.10
+aiohappyeyeballs==2.7.1
+aiosignal==1.4.0
+attrs==26.1.0
+multidict==6.1.0
+yarl==1.16.0
+idna==3.21
+frozenlist==1.4.1
+propcache==0.2.1
