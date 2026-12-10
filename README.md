@@ -75,6 +75,21 @@ history is never written to disk.
 `lbc client --serve --name alice`. It shows an invite in the sidebar for the others to use.
 With `--serve --open` (no PSK), other clients can find it with the "Discover" button.
 
+## Linux (standalone)
+
+Download `LBC-linux-x64.tar.gz` from the
+[Releases](https://github.com/HenriVSL/LowBandwidthComms/releases) page. No Python or
+codec2 install needed; it runs on distributions with glibc 2.35 or newer (Ubuntu 22.04+,
+Debian 12+, current Arch/Fedora).
+
+```sh
+tar xzf LBC-linux-x64.tar.gz
+LBC/LBC                                  # control window + web UI in your browser
+LBC/lbc-cli client --invite 'lbc1:...'   # or the full command line (also: server, probe, info)
+```
+
+Build it yourself with `packaging/linux/build.sh`.
+
 ## Windows
 
 Download `LBC-windows-x64.zip` from the
@@ -111,7 +126,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 The build runs `android/codec2/build.sh`, which downloads codec2, checks its sha256 and
 cross-compiles it for arm64-v8a and x86_64. Python sources come straight from `lbc/`.
-CI builds the APK in `.github/workflows/android.yml`.
+CI builds the APK in `.github/workflows/android.yml`, and releases include it as
+`LBC-android.apk`. It is signed with a throwaway debug key generated per CI run, so moving to
+a newer release's APK means uninstalling the old one first (which resets the app's identity).
 
 - To join a network, share an `lbc1:...` invite to "LBC" (Android share sheet), tap an
   `lbc1:` link, or paste it in the UI. The overflow menu has "Host a LAN relay" (same as

@@ -48,7 +48,7 @@ MODE_INFO: dict[int, tuple[int, int]] = {
 
 ENV_LIB = "LBC_CODEC2_LIB"     # full path or library name; tried first
 
-_POSIX_NAMES = ("libcodec2.so.1.2", "libcodec2.so.1")
+_POSIX_NAMES = ("libcodec2.so.1.2", "libcodec2.so.1.0", "libcodec2.so.1")
 _WINDOWS_NAMES = ("libcodec2.dll", "codec2.dll", "libcodec2-1.dll")
 _MAC_NAMES = ("libcodec2.dylib", "libcodec2.1.dylib")
 _LAST_RESORT = ("libcodec2.so",)   # unversioned name (Android jniLibs, dev installs)

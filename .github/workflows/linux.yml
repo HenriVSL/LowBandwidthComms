@@ -1,0 +1,51 @@
+name: linux
+
+# Standalone Linux bundle (PyInstaller, libcodec2 bundled): dist/LBC-linux-x64.tar.gz.
+# Built on Ubuntu 22.04 so the binaries run on distributions with glibc 2.35 or newer.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**", "android/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "android/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write    # attach the tarball to releases
+
+jobs:
+  bundle:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install libcodec2 and Tk
+        run: sudo apt-get update && sudo apt-get install -y libcodec2-1.0 tk
+
+      - name: Build LBC-linux-x64.tar.gz
+        run: packaging/linux/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LBC-linux-x64
+          path: dist/LBC-linux-x64.tar.gz
+          if-no-files-found: error
+
+      - name: Attach to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          for i in 1 2 3 4 5; do
+            # may lose a race with release.yml creating the same release; then retry
+            gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "$tag" --generate-notes --verify-tag || true
+            gh release upload "$tag" dist/LBC-linux-x64.tar.gz --clobber && exit 0
+            sleep $((5 * i))
+          done
+          exit 1
