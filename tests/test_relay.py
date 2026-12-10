@@ -165,10 +165,12 @@ async def test_channel_fanout_members_only(env):
     a = await client("alice").connect(relay)
     b = await client("bob").connect(relay)
     c = await client("carol").connect(relay)
-    for x in (a, b):
-        x.send([M.C_JOIN, "  Ops "])
+    # alice joins first: channel events only reach current members, so if bob's join were
+    # processed before alice's she would (correctly) never see his JOINED event
+    a.send([M.C_JOIN, "  Ops "])
     await a.wait(lambda m: m[0] == M.S_CHANNELS and any(r[1] == "ops" and r[3] for r in m[1]))
     ops = next(r[0] for r in a.find(lambda m: m[0] == M.S_CHANNELS)[-1][1] if r[1] == "ops")
+    b.send([M.C_JOIN, "  Ops "])
     await a.wait(lambda m: m[0] == M.S_EVENT and m[3] == M.EV_JOINED and m[4] == b.uid and m[5] == ops)
     c.clear()
     a.send([M.C_SEND, 77, M.TARGET_CHANNEL, ops, "hello ops"])
