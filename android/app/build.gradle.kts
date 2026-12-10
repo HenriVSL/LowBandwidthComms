@@ -8,6 +8,17 @@ val repoRoot: File = rootProject.projectDir.parentFile
 val codec2Out: File = rootProject.file("codec2/build/jniLibs")
 val appAbis = listOf("arm64-v8a", "x86_64")   // Chaquopy ships Python 3.13 for 64-bit ABIs only
 
+// Version comes from the repo's pyproject.toml, so the APK always matches the release tag.
+// versionCode = major*10000 + minor*100 + patch (must grow for Android to accept an update).
+val lbcVersion: String = Regex("^version\\s*=\\s*\"([^\"]+)\"", RegexOption.MULTILINE)
+    .find(File(repoRoot, "pyproject.toml").readText())?.groupValues?.get(1) ?: "0.0.0"
+val lbcVersionCode: Int = (lbcVersion.split(".").map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 } +
+    listOf(0, 0, 0)).take(3).let { (a, b, c) -> a * 10000 + b * 100 + c }
+
+// Release signing: only when the keystore is provided through the environment (CI secrets or a
+// local export), never from a file in the repo. Without it, assembleRelease yields an unsigned APK.
+val signingStoreFile: String? = System.getenv("LBC_SIGNING_STORE_FILE")
+
 android {
     namespace = "fi.lbc.app"
     compileSdk {
@@ -19,15 +30,28 @@ android {
         applicationId = "fi.lbc.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = lbcVersionCode
+        versionName = lbcVersion
         ndk {
             abiFilters += appAbis
         }
     }
 
+    signingConfigs {
+        if (signingStoreFile != null) {
+            create("release") {
+                storeFile = file(signingStoreFile)
+                storeType = "pkcs12"
+                storePassword = System.getenv("LBC_SIGNING_PASSWORD")
+                keyAlias = System.getenv("LBC_SIGNING_KEY_ALIAS") ?: "lbc"
+                keyPassword = System.getenv("LBC_SIGNING_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             optimization {
                 enable = false
             }

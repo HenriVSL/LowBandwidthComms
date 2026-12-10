@@ -126,9 +126,24 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 The build runs `android/codec2/build.sh`, which downloads codec2, checks its sha256 and
 cross-compiles it for arm64-v8a and x86_64. Python sources come straight from `lbc/`.
-CI builds the APK in `.github/workflows/android.yml`, and releases include it as
-`LBC-android.apk`. It is signed with a throwaway debug key generated per CI run, so moving to
-a newer release's APK means uninstalling the old one first (which resets the app's identity).
+CI builds a debug APK on every push. Releases (`v*` tags) include `LBC-android.apk`, signed
+with the LBC release key (certificate `CN=HenriVSL LBC Release`, SHA-256
+`4c6fb446fdb0a705bfb9f315707c6e8c7e268ae20d0e7c06668501d0fbde478b`), so newer releases install
+over older ones. (v0.1.1 and earlier were debug-signed: uninstall those once.)
+
+Signing key handling:
+
+- Master copy: `~/.android-signing/lbc-release.p12` + `lbc-release.password` on the maintainer's
+  machine, backed up offline. Never commit it; losing it means no more updates.
+- CI copy: secrets `LBC_SIGNING_KEYSTORE_B64` and `LBC_SIGNING_PASSWORD` in the GitHub
+  environment `android-release`, which only `v*` tags may deploy to. The job checks the
+  certificate fingerprint before uploading.
+- Local signed build:
+  ```sh
+  LBC_SIGNING_STORE_FILE=~/.android-signing/lbc-release.p12 \
+  LBC_SIGNING_PASSWORD="$(cat ~/.android-signing/lbc-release.password)" \
+  ./gradlew assembleRelease      # in android/
+  ```
 
 - To join a network, share an `lbc1:...` invite to "LBC" (Android share sheet), tap an
   `lbc1:` link, or paste it in the UI. The overflow menu has "Host a LAN relay" (same as

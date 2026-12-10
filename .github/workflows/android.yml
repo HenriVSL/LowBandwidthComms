@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write    # attach the APK to releases
+  contents: read
 
 jobs:
   apk:
@@ -56,14 +56,80 @@ jobs:
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
+  # v* tags only: signed release APK. The signing secrets live in the "android-release"
+  # environment, whose deployment policy admits only v* tags, so branch/PR workflows can't read them.
+  release-apk:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: android-release
+    permissions:
+      contents: write    # attach the APK to the release
+    defaults:
+      run:
+        working-directory: android
+    env:
+      # SHA-256 of the LBC release certificate (CN=HenriVSL LBC Release); a mismatch fails the job.
+      LBC_CERT_SHA256: 4c6fb446fdb0a705bfb9f315707c6e8c7e268ae20d0e7c06668501d0fbde478b
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Chaquopy's buildPython must match the app's Python version (3.13).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platforms;android-37.0
+            build-tools;37.0.0
+            ndk;28.2.13676358
+            cmake;3.22.1
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache codec2 source tarball
+        uses: actions/cache@v4
+        with:
+          path: android/codec2/build/codec2-*.tar.gz
+          key: codec2-${{ hashFiles('android/codec2/build.sh') }}
+
+      - name: Build signed release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.LBC_SIGNING_KEYSTORE_B64 }}
+          LBC_SIGNING_PASSWORD: ${{ secrets.LBC_SIGNING_PASSWORD }}
+        run: |
+          export LBC_SIGNING_STORE_FILE="$RUNNER_TEMP/lbc-release.p12"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$LBC_SIGNING_STORE_FILE"
+          ./gradlew --no-daemon assembleRelease -Plbc.buildPython="$(command -v python3.13 || command -v python3)"
+          rm -f "$LBC_SIGNING_STORE_FILE"
+
+      - name: Verify signature
+        run: |
+          apk=app/build/outputs/apk/release/app-release.apk
+          out="$("$ANDROID_HOME"/build-tools/37.0.0/apksigner verify --print-certs "$apk")"
+          echo "$out" | grep -q "certificate SHA-256 digest: $LBC_CERT_SHA256" \
+            || { echo "::error::APK not signed with the LBC release key"; echo "$out"; exit 1; }
+          cp "$apk" LBC-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lbc-release-apk
+          path: android/LBC-android.apk
+          if-no-files-found: error
+
       - name: Attach to the GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          cp app/build/outputs/apk/debug/app-debug.apk LBC-android.apk
           for i in 1 2 3 4 5; do
+            # may lose a race with release.yml creating the same release; then retry
             gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "$tag" --generate-notes --verify-tag || true
             gh release upload "$tag" LBC-android.apk --clobber && exit 0
             sleep $((5 * i))
